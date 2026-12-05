@@ -16,6 +16,15 @@ STREAM_SRC := usb_iokit.c caiaq_protocol.c codec_mode2.c
 # Sandboxed coreaudiod loads HAL plugins from the SYSTEM dir only (root:wheel),
 # never ~/Library — confirmed empirically. install-probe uses sudo.
 HAL_DIR := /Library/Audio/Plug-Ins/HAL
+
+# Restart coreaudiod so it loads or drops a driver. AirPlayXPCHelper must be
+# restarted with it: the helper registers its audio driver twice as many times
+# after each coreaudiod restart it lives through (2, 4, 8, ... counted in
+# coreaudiod's "Registering remote driver" log lines on macOS 27.2). After a
+# dozen restarts that is thousands of registrations, and every audio client
+# spends minutes at full CPU handling the device list changes. It ignores
+# SIGTERM. launchd starts a new one.
+RESTART_AUDIO := sudo killall coreaudiod || true; sudo killall -9 AirPlayXPCHelper || true
 PROBE_BUNDLE := $(BUILD)/RK3SandboxProbe.driver
 MIDI_PROBE_BUNDLE := $(BUILD)/RK3MidiProbe.driver
 DRIVER_BUNDLE := $(BUILD)/RigKontrol3.driver
@@ -161,12 +170,12 @@ install-probe: $(PROBE_BUNDLE)
 	sudo rm -rf $(HAL_DIR)/RK3SandboxProbe.driver
 	sudo cp -R $(PROBE_BUNDLE) $(HAL_DIR)/
 	@echo "Installed to $(HAL_DIR). Restarting coreaudiod..."
-	sudo killall coreaudiod || true
+	$(RESTART_AUDIO)
 	@echo "Wait ~3s, then: make probe-log"
 
 uninstall-probe:
 	sudo rm -rf $(HAL_DIR)/RK3SandboxProbe.driver
-	sudo killall coreaudiod || true
+	$(RESTART_AUDIO)
 	@echo "Uninstalled."
 
 probe-log:
@@ -193,12 +202,12 @@ install-midi-probe: $(MIDI_PROBE_BUNDLE)
 	sudo cp -R $(MIDI_PROBE_BUNDLE) $(HAL_DIR)/
 	sudo codesign --force --sign - $(HAL_DIR)/RK3MidiProbe.driver
 	@echo "Installed to $(HAL_DIR). Restarting coreaudiod..."
-	sudo killall coreaudiod || true
+	$(RESTART_AUDIO)
 	@echo "Wait ~3s, then: make midi-probe-log"
 
 uninstall-midi-probe:
 	sudo rm -rf $(HAL_DIR)/RK3MidiProbe.driver
-	sudo killall coreaudiod || true
+	$(RESTART_AUDIO)
 	@echo "Uninstalled."
 
 midi-probe-log:
@@ -230,12 +239,12 @@ install-driver: $(DRIVER_BUNDLE)
 	# Invalid / Invalid Page) even though `codesign -vv` reports "valid on disk".
 	sudo codesign --force --sign - $(HAL_DIR)/RigKontrol3.driver
 	@echo "Installed to $(HAL_DIR). Restarting coreaudiod..."
-	sudo killall coreaudiod || true
+	$(RESTART_AUDIO)
 	@echo "Wait ~3s, then check Audio MIDI Setup / 'make driver-log'."
 
 uninstall-driver:
 	sudo rm -rf $(HAL_DIR)/RigKontrol3.driver
-	sudo killall coreaudiod || true
+	$(RESTART_AUDIO)
 	@echo "Uninstalled."
 
 # Convenience: build + install BOTH components (audio driver + MIDI helper).

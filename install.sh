@@ -47,6 +47,10 @@ fi
 
 echo "==> Restarting coreaudiod"
 sudo killall coreaudiod 2>/dev/null || true
+# AirPlayXPCHelper registers its audio driver twice as often after every
+# coreaudiod restart it lives through, until each restart costs minutes of CPU.
+# A new one registers once. It ignores SIGTERM; launchd starts it again.
+sudo killall -9 AirPlayXPCHelper 2>/dev/null || true
 
 echo
 echo "Done. Plug in the RigKontrol 3 and check Audio MIDI Setup."
