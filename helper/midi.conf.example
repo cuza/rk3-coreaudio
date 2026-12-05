@@ -1,19 +1,19 @@
-# RigKontrol 3 — MIDI mapping config
+# Rig Kontrol 3 MIDI mapping
 #
-# Copy to ~/.config/rk3/midi.conf to override the built-in defaults. The helper
-# (rk3midihelper / the standalone rk3midi tool) reads it at startup, and again
-# whenever you run `rk3-reload-config` (which sends it SIGHUP) — so edits apply
-# live, no restart:
+# This file shows every setting with its default, so an unedited copy changes
+# nothing. RK3 Mapper writes the same format. To edit the mapping by hand:
 #
 #   mkdir -p ~/.config/rk3
-#   cp docs/midi.conf.example ~/.config/rk3/midi.conf
+#   cp "/Library/Application Support/RigKontrol3/midi.conf.example" ~/.config/rk3/midi.conf
 #   $EDITOR ~/.config/rk3/midi.conf
-#   rk3-reload-config
+#   pkill -HUP rk3midihelper
 #
-# A missing file is fine — everything below shows the built-in default, so an
-# unedited copy changes nothing. Bad lines are logged and skipped (that one
-# setting keeps its default). '#' starts a comment; tokens are separated by
-# whitespace and/or '='. Set RK3_MIDI_CONFIG to point at a different file.
+# The helper reads ~/.config/rk3/midi.conf when it starts and again on SIGHUP,
+# so an edit applies without a restart. Set RK3_MIDI_CONFIG to use another file.
+# Without a file the helper uses the defaults below.
+#
+# '#' starts a comment. Tokens are separated by whitespace or '='. The helper
+# reports a bad line in its log and skips it, and that control keeps its default.
 
 # MIDI channel for every control that does not set its own, 1..16.
 channel = 1
@@ -27,48 +27,54 @@ channel = 1
 # value (the value a control just sent, for a second).
 # display = program
 
-# ---- Foot buttons (P1..P9 by the PRINTED label; the scrambled firmware bit
-#      order is handled for you) --------------------------------------------
+# ---- Foot switches ---------------------------------------------------------
 #
 #   button N = [mode] <type> [options]
 #
+# N is the number printed on the device, 1..9. Switch 9 is the one under the
+# treadle.
+#
 # Type, the message the button sends:
-#   cc N         Control Change N                              (the default)
-#   note N       Note On N; "off" is velocity 0
+#   cc N         Control Change N. This is the default.
+#   note N       Note On N. "Off" is velocity 0.
 #   polyat N     Poly Pressure on note N
 #   chanat       Channel Pressure
-#   program      Program Change; the value is the program number
+#   program      Program Change. The value is the program number.
 #   pitchbend    Pitchbend, values 0..16383
 #   songpos      Song Position, values 0..16383
-#   start | stop | continue     transport; sent once per press
-#   mcu N        Mackie Control button N: a note on channel 1
-#   off          disable the button
+#   start | stop | continue     transport, sent once per press
+#   mcu N        Mackie Control button N, which is a note on channel 1
+#   off          the button sends nothing
 #
-# Mode (default = momentary):
-#   momentary   press -> value, release -> rest. `gate` means the same.
-#   toggle      each press flips between value and rest; release ignored
-#   trigger     each press sends value; nothing on release
-#   inc         each press adds `step` to the last value sent, within min..max.
-#               With `wrap` it starts over at the other end, else it stops there.
-#   hold        momentary on the main number, PLUS `long` fires when held past
-#               `time` ms
-#   tap         tap vs hold, mutually exclusive: a quick press pulses the main
-#               number, holding past `time` ms pulses `long` instead
-#               (release-triggered, so a tap feels instant)
+# Mode, momentary unless set:
+#   momentary   The press sends value and the release sends rest. `gate` means
+#               the same.
+#   toggle      Each press flips between value and rest. The release does nothing.
+#   trigger     Each press sends value. The release sends nothing.
+#   inc         Each press adds `step` to the last value sent, within min..max.
+#               With `wrap` it starts over at the other end. Without it the
+#               value stops at the end.
+#   hold        Like momentary on the main number. Held past `time` ms, the
+#               button also sends value on the `long` number.
+#   tap         A quick press pulses the main number. A press held past `time`
+#               ms pulses the `long` number and not the main one. The tap is
+#               sent on release, so only a hold waits for the threshold.
 #
 # Options:
 #   ch C               channel for this button, 1..16
-#   value V, rest V    the two values a button sends (default 127 and 0)
-#   min V max V step S wrap     the range of inc (default 0, 127, 1, no wrap)
+#   value V, rest V    the two values a button sends, 127 and 0 by default
+#   min V max V step S wrap     the range of inc: 0, 127, 1 and no wrap by default
 #   up                 toggle, trigger and inc act on release, not on press
-#   led out | led in   what the button's LED shows. out (default): the switch's
-#                      own state: lit while held, or while a toggle is on.
-#                      in: what the host last sent back for this control.
-#   long N, time MS    hold/tap: the second number and the threshold (350 ms)
+#   led out | led in   what the button's LED shows. With `out`, the default, it
+#                      shows the switch's own state: lit while held, or while a
+#                      toggle is on. With `in` it shows what the host last sent
+#                      back for this control.
+#   long N, time MS    for hold and tap: the second number, and the threshold,
+#                      350 ms by default
 #
 # Send a button's own message back to the "RigKontrol 3" MIDI output and the
-# pedal follows: a toggle takes the new state, an `led in` LED shows it. That
-# keeps the LEDs right when you switch an effect with the mouse.
+# pedal follows it. A toggle takes the new state and an `led in` LED shows it.
+# That keeps the LEDs right when you switch an effect with the mouse.
 button 1 = cc 20
 button 2 = cc 21
 button 3 = cc 22
@@ -79,42 +85,48 @@ button 7 = cc 26
 button 8 = cc 27
 button 9 = cc 28
 # Examples:
-# button 1 = toggle cc 20                 # press to turn on, press again off
-# button 2 = hold cc 21 long 30 time 400  # CC21 momentary; +CC30 if held >400ms
-# button 3 = tap  cc 22 long 31 time 350  # tap=CC22, hold=CC31 (one or the other)
+# button 1 = toggle cc 20                 # press to turn on, press again to turn off
+# button 2 = hold cc 21 long 30 time 400  # CC 21 while held, plus CC 30 after 400 ms
+# button 3 = tap  cc 22 long 31 time 350  # a tap sends CC 22, a hold sends CC 31
 # button 4 = trigger program value 12 ch 2    # select program 12 on channel 2
 # button 5 = inc program min 0 max 9 step -1 wrap   # previous preset of ten
 # button 6 = inc program min 0 max 9 wrap           # next preset
-# button 7 = toggle note 36 value 100     # a note that stays on until pressed again
+# button 7 = toggle note 36 value 100     # a note that stays on until the next press
 # button 8 = trigger start
 
-# ---- Expression pedals -----------------------------------------------------
+# ---- Pedals ----------------------------------------------------------------
 #
-#   treadle      the built-in foot treadle
-#   exp1 / exp2  the two rear external pedal jacks
+#   pedal NAME = <type> [options]
 #
-#   cc N                 continuous CC, 0..127. Other types: polyat N, chanat,
-#                        program, pitchbend (14 bit), or `off` for none.
+# NAME is treadle for the built-in pedal, or exp1 or exp2 for the two jacks on
+# the back.
+#
+#   cc N                 Control Change N, 0..127. The other types are polyat N,
+#                        chanat, program and pitchbend, which is 14 bit. `off`
+#                        sends no position.
 #   ch C                 channel for this pedal, 1..16
-#   min V, max V         the values at the heel and at the toe (default 0 and
-#                        full scale). min above max inverts the pedal.
+#   min V, max V         the values at the heel and at the toe, 0 and full scale
+#                        by default. min above max inverts the pedal.
 #   dead PCT             percent of the travel at each end that already counts
-#                        as the end, so both end values are always reached
-#                        (default 2)
-#   calibMin/calibMax    raw ADC readings (rest..full) that map to CC 0..127.
-#                        Set these with `rk3-calibrate 1|2|3` (1=treadle,
-#                        2=EXP1, 3=EXP2) — it sweeps + writes them for you.
-#   switch N             ALSO emit a derived on/off CC N from the pedal value:
-#                        127 when value >= son, 0 when value < soff. The son/soff
-#                        gap is hysteresis so it doesn't chatter at the edge.
-#   son V / soff V       switch on/off thresholds in 0..127 (default 5 / 3)
+#                        as the end, so the pedal always reaches both end
+#                        values. 2 by default.
+#   calibMin N, calibMax N   the raw sensor readings at the heel and at the toe.
+#                        The Calibrate button in RK3 Mapper measures them and
+#                        writes them here.
+#   switch N             also send Control Change N as an on/off switch taken
+#                        from the pedal's position: 127 at son or above, 0
+#                        below soff.
+#   son V, soff V        the two switch positions, 0..127, 5 and 3 by default.
+#                        The gap between them keeps the switch from flickering
+#                        at the edge.
 pedal treadle = cc 11 calibMin 40 calibMax 270
 pedal exp1    = cc 12 calibMin 0  calibMax 1023
 pedal exp2    = cc 13 calibMin 0  calibMax 1023
+# Example: the treadle sweeps CC 11 and turns CC 9 on once it leaves the heel.
+# pedal treadle = cc 11 calibMin 40 calibMax 270 switch 9 son 5 soff 3
+
 # A footswitch in a rear jack: `jack exp1 = ...` takes the same words as a
-# button and replaces that jack's pedal line. calibMin/calibMax are the two
-# readings of the switch. Start with it released: the first reading counts as
+# button and replaces that jack's pedal line. calibMin and calibMax are the two
+# readings of the switch. Start with it released. The first reading counts as
 # the released position, so normally open and normally closed switches both work.
 # jack exp1 = toggle cc 64
-# Example — treadle sweeps CC11 AND turns CC9 on once you push off the heel:
-# pedal treadle = cc 11 calibMin 40 calibMax 270 switch 9 son 5 soff 3

@@ -1,5 +1,5 @@
 // Model + reader/writer for rk3-coreaudio's ~/.config/rk3/midi.conf.
-// Mirrors rk3_midi_load_config() in src/rk3_midi.c; keep the two in sync.
+// Mirrors rk3_midi_load_config() in helper/rk3_midi.c. Keep the two in step.
 import Foundation
 
 /// What a control sends. Raw values are the config keywords.

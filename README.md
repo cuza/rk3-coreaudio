@@ -1,205 +1,107 @@
-# rk3-coreaudio
+# Rig Kontrol 3 for macOS
 
-A userspace **macOS audio + MIDI driver for the Native Instruments RigKontrol 3**
-(USB VID `0x17cc` / PID `0x1940`), built for Apple Silicon.
+Native Instruments stopped supporting the Rig Kontrol 3 on the Mac years ago, and its driver does not load on Apple Silicon. This project makes the pedal work again: as an audio interface, as a MIDI foot controller, and with an editor for what each control sends.
 
-<img width="900" height="687" alt="image" src="https://github.com/user-attachments/assets/88b9b720-f3f7-4763-ba35-023e423bfd19" />
+It is independent software. Native Instruments did not make it and does not support it. "Rig Kontrol", "Guitar Rig" and "Native Instruments" are trademarks of Native Instruments GmbH.
 
+## What you get
 
-NI never shipped an Apple-Silicon driver for the RigKontrol 3 — the official
-package is a 32-bit-era kext that no longer loads on modern macOS. This project
-reimplements the device protocol (originally from the Linux `snd-usb-caiaq`
-kernel driver) as a modern **CoreAudio AudioServer plugin** plus a small CoreMIDI
-helper, so the RK3 works as a normal sound card and MIDI foot controller again.
-
-What you get:
-
-- **2-in / 2-out USB audio** at 44.1 / 48 / 96 / 192 kHz, switchable live in
-  Audio MIDI Setup. Appears as a standard CoreAudio device usable by Reaper,
-  the system, or any audio app.
-- **Latency.** The driver adds 8 ms to the IO buffer at any rate: 6.5 ms on
-  the input side and 1.5 ms on the output side. With a 64-frame buffer at 48 kHz
-  that is about 9.3 ms from input to output, plus the device's converters. This
-  is the budget in `plugin/rk3_device.c`, not a loopback measurement.
-- **MIDI jacks.** The DIN connectors are published as the CoreMIDI source
-  **"RigKontrol 3 MIDI In"** and the destination **"RigKontrol 3 MIDI Out"**.
-  Not yet tested with a MIDI device attached.
-- **MIDI foot controls** — the 9 foot buttons and the pedals are published as a
-  CoreMIDI source named **"RigKontrol 3"** (buttons → CC20–28; built-in treadle →
-  CC11; the two rear expression-pedal jacks → CC12 / CC13). Always on; works with
-  or without audio streaming. The display shows `Con`. The mapping is
-  **configurable**: message type, channel, values and mode per control. See
-  *MIDI mapping config* below.
-- **Switch LEDs and feedback.** Each switch's LED shows its state. Send a
-  control's own message back to the **"RigKontrol 3"** destination and the pedal
-  follows it, so the LEDs stay right when an effect is switched on screen.
-- **Tempo flash** — the helper also exposes a CoreMIDI *destination* named
-  **"RigKontrol 3"**. Send it MIDI Beat Clock from your DAW and the display's
-  decimal point blinks on the beat (`Con` → `Con.`), aligned to the transport's
-  Start/Continue and cleared on Stop.
-- **LED / 7-segment control** over a loopback socket (see `tools/rk3led`).
-
-> **Unofficial / unaffiliated.** "RigKontrol" and "Native Instruments" are
-> trademarks of Native Instruments GmbH. This project is an independent,
-> community-built driver and is **not** produced, endorsed by, or affiliated
-> with Native Instruments. Use at your own risk.
+- **An audio interface.** The pedal appears in Core Audio as "RigKontrol 3": two inputs, two outputs, 24 bit, at 44.1, 48, 96 or 192 kHz. Any application can use it.
+- **A MIDI foot controller.** The nine footswitches, the treadle and the two rear pedal jacks send MIDI on the source "RigKontrol 3". The switch LEDs and the display work.
+- **The MIDI jacks.** The connectors on the back appear as "RigKontrol 3 MIDI In" and "RigKontrol 3 MIDI Out". These have not been tried with a MIDI device attached.
+- **RK3 Mapper.** An app with a picture of the pedal. Click a control and choose what it sends.
 
 ## Requirements
 
-- Apple Silicon Mac (built with `-mmacosx-version-min=12.0`; macOS 12 Monterey or
-  later).
-- A RigKontrol 3 unit.
-- For building from source: the Xcode Command Line Tools (`xcode-select --install`).
+- A Mac with Apple Silicon
+- macOS 14 or later
+- A Rig Kontrol 3. This was built and tested with firmware version 13, the last one Native Instruments shipped.
 
-## Install from a prebuilt release
+## Install
 
-> The driver bundle is **ad-hoc signed**, not notarized. macOS quarantines files
-> downloaded from the internet, and sandboxed `coreaudiod` refuses to load a
-> quarantined ad-hoc bundle — so you must strip the quarantine attribute. The
-> `install.sh` script does this for you.
+Download `RigKontrol3-<version>.pkg` from the releases page and open it.
 
-1. Download `rk3-coreaudio-macos.zip` from the
-   [Releases](../../releases) page and unzip it.
-2. In Terminal, from the unzipped folder:
+Audio pauses for a few seconds at the end of a first install, while macOS loads the driver. An update does not interrupt other audio.
 
-   ```sh
-   ./install.sh
-   ```
-
-   It will (with `sudo`, so you'll be prompted for your password):
-   - strip the `com.apple.quarantine` attribute,
-   - copy `RigKontrol3.driver` to `/Library/Audio/Plug-Ins/HAL/`,
-   - re-sign it in place (required — see note below),
-   - install the MIDI helper to `/usr/local/bin` + a per-user LaunchAgent,
-   - restart `coreaudiod`.
-
-3. Plug in the RigKontrol 3. It should appear in **Audio MIDI Setup** as a
-   2-in/2-out device, the display should read `CON`, and a **"RigKontrol 3"**
-   MIDI source should be available to your DAW.
+Then plug in the pedal. The display shows the sample rate and then `Con`. Choose "RigKontrol 3" as the audio device in your application or in Audio MIDI Setup, and as a MIDI input for the foot controls.
 
 To remove everything:
 
 ```sh
-./uninstall.sh
+sudo "/Library/Application Support/RigKontrol3/uninstall.sh"
 ```
 
-## Build from source
+Your mapping in `~/.config/rk3` is kept.
 
-```sh
-git clone <this repo>
-cd rk3-coreaudio
+## Latency
 
-make test            # codec unit test, no hardware needed
-make driver          # build build/RigKontrol3.driver
-sudo make install-driver
-make midihelper && sudo make install-midihelper   # MIDI foot controls
-```
+The driver adds 8 ms to the IO buffer at every sample rate: 6.5 ms on the input side and 1.5 ms on the output side. With a 64-frame buffer at 48 kHz, a signal takes about 9.3 ms from input to output, plus the time the pedal's own converters need. That figure is the driver's budget. Nobody has measured it with a loopback cable yet.
 
-Useful targets (see the `Makefile` for the full list):
+## Mapping the controls
 
-| Target | What it does |
-| --- | --- |
-| `make driver` / `sudo make install-driver` | build / install the audio driver |
-| `sudo make reload-driver` | update an installed driver and restart only its host process, leaving `coreaudiod` running |
-| `make midihelper` / `sudo make install-midihelper` | build / install the CoreMIDI helper |
-| `make uninstall-driver`, `uninstall-midihelper` | remove them |
-| `make driver-log`, `midihelper-log` | tail the live os_log / helper log |
-| `make all` | build the hardware probe/diagnostic tools |
-| `make iotest` | build the loopback audio test tool |
-| `make test` | run the codec unit test (no hardware) |
+Open RK3 Mapper from Applications. Click a switch or a pedal in the picture, change it in the panel on the right, and press Save & Apply. The change takes effect at once.
 
-## MIDI mapping config
+Each footswitch can send a Control Change, a note, a Program Change, pitchbend, pressure, or a transport message, on its own channel if you like. The modes are:
 
-The built-in mapping (buttons → CC20–28, treadle → CC11, rear jacks → CC12/13,
-all momentary) works out of the box. To change it, drop a config file at
-`~/.config/rk3/midi.conf` — the helper reads it at startup and again whenever you
-run `rk3-reload-config`, so edits apply live without a restart:
+| Mode | What it does |
+|---|---|
+| Gate | Sends the on value on press and the off value on release |
+| Toggle | Each press flips between the on and off values |
+| Trigger | Sends one value on each press |
+| Increment | Each press adds a step to the last value, within a range |
+| Hold | Works like Gate, and sends a second number when held |
+| Tap | A quick tap sends one number, a long press another |
 
-```sh
-mkdir -p ~/.config/rk3
-cp docs/midi.conf.example ~/.config/rk3/midi.conf
-$EDITOR ~/.config/rk3/midi.conf
-rk3-reload-config
-```
+Each pedal sends a Control Change, pressure, Program Change or 14-bit pitchbend between a heel value and a toe value. A heel value above the toe value inverts the pedal. Calibrate measures the pedal's travel.
 
-A missing file is fine — everything falls back to the built-in default, and bad
-lines are logged (`make midihelper-log`) and skipped. The file lets you set:
+More that the app can set:
 
-- **Output channel** (`channel 1..16`).
-- **Per-button behaviour** by the *printed* P1..P9 label (firmware bit-scramble is
-  handled for you): `momentary` (default), `toggle` (press flips a latch),
-  `hold` (momentary CC plus a second CC when held past `time` ms), `tap` (quick
-  tap vs hold fire different CCs, mutually exclusive), or `off`.
-- **Per-pedal mapping** for `treadle` / `exp1` / `exp2`: continuous `cc`, raw-ADC
-  `calibMin`/`calibMax`, and an optional derived on/off `switch` CC with
-  `son`/`soff` hysteresis thresholds.
+- **LEDs.** A switch's LED shows its own state, or what your software last sent back for that control.
+- **Feedback.** Send a control's own message to the "RigKontrol 3" MIDI output and the pedal follows it. Toggles and LEDs then stay right when you switch an effect on screen.
+- **Display.** `Con`, the current program number, or the value a control just sent.
+- **A footswitch in a rear jack.** The jack then works as a tenth or eleventh switch.
+- **Output.** Messages can go to the computer, to the MIDI OUT jack, or both.
+- **Templates.** Save mappings as files and open them again. The File menu also imports templates from Native Instruments' Controller Editor and loads its factory mapping.
 
-Calibrate a pedal's travel with `rk3-calibrate <1|2|3>` (1 = treadle, 2 = EXP1,
-3 = EXP2): it asks the running helper to capture the raw min/max while you sweep
-the pedal, then writes `calibMin`/`calibMax` into the config and applies them
-live. See `docs/midi.conf.example` for the full annotated syntax.
+Send MIDI clock to the "RigKontrol 3" output and the display's decimal point blinks on the beat.
 
-(`rk3-reload-config` and `rk3-calibrate` are installed to `/usr/local/bin` by
-`make install-midihelper`.)
-
-### RK3 Mapper
-
-`mapper/` holds a small macOS app that edits the same file with a picture of
-the device: click a switch or pedal, set its mode and CC numbers, and the app
-writes `~/.config/rk3/midi.conf` and tells the helper to reload. It also shows
-the MIDI the helper sends, and starts the pedal calibration.
-
-```sh
-make -C mapper install     # builds "RK3 Mapper.app" and copies it to /Applications
-```
-
-It needs macOS 14 and the Swift compiler from the Xcode command line tools.
-Prebuilt releases include the app, and `install.sh` copies it to /Applications.
-
-### Why the in-place re-sign matters
-
-A HAL plugin is loaded by a **sandboxed** `coreaudiod` helper. If you copy a new
-bundle *over* an existing one, stale code pages remain and the helper is
-`SIGKILL`ed at `dlopen` with a code-signature/invalid-page error — even though
-`codesign -vv` reports "valid on disk". The install path always does
-`rm -rf` → copy → `codesign --force --sign -` **in place** to avoid this. Keep
-that ordering if you script your own install.
+The mapping is a text file, `~/.config/rk3/midi.conf`. You can edit it by hand. An annotated example with every option is installed at `/Library/Application Support/RigKontrol3/midi.conf.example`.
 
 ## Troubleshooting
 
-- **Device doesn't appear / no audio:** `make driver-log` and look for USB claim
-  or codesign errors. Unplug/replug the RK3 if the interface got wedged.
-- **`coreaudiod` pegged at 100% CPU:** quit audio apps and reboot; never
-  `killall coreaudiod` or replug the device mid-stream while it's wedged.
-- **No MIDI:** confirm the helper is running (`make midihelper-log`), and that
-  the "RigKontrol 3" source is enabled in your DAW. MIDI works with or without
-  an active audio stream.
+- **The pedal does not show up.** Unplug it and plug it back in. If it stays missing, install the package again.
+- **No MIDI from the footswitches.** RK3 Mapper's status line says whether it sees the pedal. The helper writes its log to `/tmp/dev.cuza.rk3.midihelper.log`.
+- **Clicks or dropouts.** The driver logs a line for each one: `log show --last 5m --predicate 'subsystem == "dev.cuza.rk3"' --info`. Late output frames and early input frames mean the Mac was too busy to keep up at that moment.
+
+## Build from source
+
+You need the Xcode command line tools.
+
+```sh
+make            # the driver, the helper and RK3 Mapper
+make test       # unit tests, no pedal needed
+make pkg        # build/RigKontrol3-<version>.pkg
+make install    # build the package and install it
+```
+
+The build signs with the Developer ID certificates in your keychain if it finds them. Without them it signs ad hoc, which works on the Mac that built it. `make notarize` submits the package to Apple, using a notarytool keychain profile named `rigkontrol3`.
+
+`make reload` swaps a rebuilt driver into an existing install and restarts only the process that hosts it, so `coreaudiod` keeps running.
 
 ## How it works
 
-- `usb_iokit.c`, `caiaq_protocol.c`, `codec_mode2.c` — USB transport (IOUSBLib),
-  the caiaq vendor protocol, and the mode-2 sample codec.
-- `rk3_host.m`: the audio engine on the IOUSBHost framework: 1 ms
-  isochronous requests, rings indexed by sample time, a clock locked to the
-  capture stream, playback paced by capture, plus the MIDI and LED relay.
-  `tools/hosttest.m` runs it without coreaudiod.
-- `rk3_engine.c`: the earlier IOUSBLib engine, still used by the standalone
-  tools.
-- `plugin/rk3_device.c` — the AudioServerPlugin (device, streams, volume/mute,
-  multi-rate, clock).
-- `rk3_midi.c` + `tools/rk3midihelper.c` — decode foot controls → CC and publish
-  the CoreMIDI source from a normal-user LaunchAgent (the sandboxed driver
-  cannot publish CoreMIDI itself). The helper also publishes the matching
-  destination and turns incoming MIDI Beat Clock into the display's beat flash,
-  which it sends to the engine over the same loopback LED socket.
+| Directory | Contents |
+|---|---|
+| `driver/` | The Core Audio plug-in. `rk3_host.m` is the engine: it talks to the pedal through the IOUSBHost framework with 1 ms isochronous requests. `rk3_device.c` presents the device to Core Audio. |
+| `helper/` | The MIDI helper. Core Audio's driver host is sandboxed and cannot use CoreMIDI, so the driver forwards the pedal's control reports to this small program over loopback UDP, and the helper owns the MIDI endpoints. `rk3_midi.c` is the mapping. |
+| `mapper/` | RK3 Mapper, a SwiftUI app that edits the mapping file and tells the helper to reload it. |
+| `installer/` | The package scripts, the installer's screens, the launch agent and the uninstaller. |
+| `tests/` | Tests for the sample codec and the mapping. |
 
-To use the tempo flash, enable the **"RigKontrol 3"** output in your DAW and turn
-on its "send MIDI clock" option (in Reaper: *Preferences → MIDI Devices*), then
-start playback.
+The pedal speaks a vendor protocol, not USB audio class. The packet format and the control commands follow the Linux `snd-usb-caiaq` driver.
 
-Design notes and the reverse-engineering history are in [`docs/`](docs/).
+## Credits and licence
 
-## License
+This started as a fork of [rk3-coreaudio](https://github.com/mihaimetal/rk3-coreaudio) by mihaimetal, which first got the pedal streaming on Apple Silicon. The protocol knowledge comes from the Linux kernel's `snd-usb-caiaq` driver by Daniel Mack and Karsten Wiese.
 
-GPL-2.0. This driver reimplements protocol logic derived from the
-GPL-2.0-licensed Linux `snd-usb-caiaq` driver; see [LICENSE](LICENSE).
+GPL-2.0. See `LICENSE`.

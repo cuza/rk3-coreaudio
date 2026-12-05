@@ -669,7 +669,7 @@ static void control_start(void)
 	});
 	show_boot_sequence();
 
-	/* Display and LED frames from the MIDI helper and tools/rk3led. A datagram is a
+	/* Display and LED frames from the MIDI helper. A datagram is a
 	 * control_state buffer; it goes out as one WRITE_IO. While one is in flight the
 	 * newest frame waits, so the device always ends up showing the last one. */
 	led_src = udp_listen(RK3_LED_UDP_PORT, ^(const uint8_t *buf, size_t n) {

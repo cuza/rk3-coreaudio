@@ -1,17 +1,8 @@
 /*
- * rk3_device.c — RigKontrol 3 AudioServerPlugin (CoreAudio HAL driver).
- *
- * Publishes one 2-in/2-out 48 kHz Float32 device backed by the IOUSBLib isoc
- * engine (rk3_host.{h,m}), which owns the USB device directly inside
- * coreaudiod (sandbox de-risk passed 2026-06-21: euid-202 daemon can open the
- * RK3). The HAL object model (plugin -> device -> input/output streams) follows
- * Apple's NullAudio sample; IO bridges Float32 <-> the engine's S24_3BE rings.
- *
- * Clocking (v1): host-clock zero-timestamps at the nominal rate (NullAudio
- * model). The engine's rings absorb the small device/host drift. Proper device-
- * clock sync + latency tuning is Step 5.
- *
- * Install: /Library/Audio/Plug-Ins/HAL/RigKontrol3.driver ; sudo killall coreaudiod.
+ * The Core Audio server plug-in for the Rig Kontrol 3. It publishes one device
+ * with a stereo Float32 input stream, a stereo output stream, and a software
+ * volume and mute control. The engine in rk3_host.m owns the USB device, holds
+ * the audio rings and supplies the clock.
  */
 
 #include "rk3_host.h"
@@ -40,27 +31,21 @@ static os_log_t dev_log(void)
 /* ---- object IDs ------------------------------------------------------ */
 
 enum {
-	kObjID_PlugIn        = kAudioObjectPlugInObject,   /* == 1 */
+	kObjID_PlugIn        = kAudioObjectPlugInObject,
 	kObjID_Device        = 2,
 	kObjID_Stream_Input  = 3,
 	kObjID_Stream_Output = 4,
-	kObjID_Volume_Output = 5,   /* master output volume control (software gain) */
-	kObjID_Mute_Output   = 6,   /* master output mute control (software) */
+	kObjID_Volume_Output = 5,
+	kObjID_Mute_Output   = 6,
 };
 
 #define kDevice_UID          "RigKontrol3:17cc:1940"
 #define kDevice_ModelUID     "RigKontrol3:Model"
 #define kDefaultSampleRate   48000.0
-/*
- * Sample rates published to CoreAudio. The caiaq protocol also supports 88200, but
- * we expose the four the user wants. The engine sets the matching AUDIO_PARAMS and
- * recomputes its packet size (rk3h_set_rate); the rate-change handshake
- * (SetPropertyData NominalSampleRate -> RequestDeviceConfigurationChange ->
- * Drv_PerformDeviceConfigChange) reopens audio at the new rate, even mid-session.
- */
+/* The device also runs at 88200 Hz. That rate is not published. */
 static const Float64 kSupportedRates[] = { 44100.0, 48000.0, 96000.0, 192000.0 };
 #define kNumSupportedRates ((UInt32)(sizeof(kSupportedRates)/sizeof(kSupportedRates[0])))
-#define kRingFrames          RK3H_RING  /* zero-timestamp period (frames) */
+#define kRingFrames          RK3H_RING  /* zero timestamp period, in frames */
 
 /*
  * Latency budget. The rings are indexed by sample time, so the two safety
@@ -90,7 +75,7 @@ static const Float64 kSupportedRates[] = { 44100.0, 48000.0, 96000.0, 192000.0 }
  * (NIUSBAudioDriver 2.8.0) reported to Core Audio, with
  * n = rate / 8000 + 11: input 4n, output 8n. That is 68 and 136 frames at
  * 48 kHz. The formula is shared by all of NI's caiaq devices, so treat it as
- * NI's estimate; a loopback measurement (tools/iotest --latency) would replace it.
+ * NI's estimate. A loopback measurement would replace it.
  */
 #define DEVICE_LATENCY_FRAMES(rate, input) \
 	((UInt32)(((int)(rate) / 8000 + 11) * ((input) ? 4 : 8)))
@@ -104,13 +89,10 @@ static UInt32 gRefCount = 0;
 static AudioServerPlugInHostRef gHost = NULL;
 
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
-static UInt32 gIOCount = 0;             /* StartIO/StopIO refcount */
+static UInt32 gIOCount = 0;             /* StartIO calls not yet matched by StopIO */
 
-/*
- * Current nominal sample rate (the live device format). Read on the IO/property
- * threads; only changed inside the config-change handshake (Drv_PerformDeviceConfig
- * Change), which the HAL runs with IO stopped. Validated against kSupportedRates.
- */
+/* Changes only in Drv_PerformDeviceConfigChange, which Core Audio calls with IO
+ * stopped. The IO and property threads read it without a lock. */
 static Float64 gSampleRate = kDefaultSampleRate;
 
 static Boolean rate_is_supported(Float64 r)
@@ -121,19 +103,17 @@ static Boolean rate_is_supported(Float64 r)
 }
 
 /*
- * Master output volume (software gain). The RK3 has no hardware output-level
- * control, so without a CoreAudio volume control object the system volume keys /
- * menu slider are greyed out. We publish one kAudioVolumeControlClassID object on
- * the output scope and apply the gain to the Float32 mix in Drv_DoIOOperation.
+ * Output volume. The device has no level control of its own, and without a
+ * volume control object macOS greys out the volume keys and the menu bar
+ * slider. Drv_DoIOOperation applies the gain to the mix.
  *
- * The control value is a 0..1 scalar mapped linearly in dB over [kMinVolumeDB, 0].
- * gVolumeGain is the precomputed linear multiplier read on the realtime IO thread
- * (atomic, no lock); gVolumeScalar is the control's reported value.
+ * The control value runs from 0 to 1 and maps linearly in decibels from
+ * kMinVolumeDB to 0. gVolumeGain is the linear multiplier the IO thread reads.
  */
 #define kMinVolumeDB (-64.0f)
 #define kMaxVolumeDB (0.0f)
-static Float32          gVolumeScalar = 1.0f;     /* control value, 0..1 */
-static _Atomic Float32  gVolumeGain   = 1.0f;     /* linear gain, read on IO thread */
+static Float32          gVolumeScalar = 1.0f;
+static _Atomic Float32  gVolumeGain   = 1.0f;
 
 static Float32 vol_scalar_to_db(Float32 s)
 {
@@ -150,11 +130,10 @@ static Float32 vol_db_to_scalar(Float32 db)
 }
 static Float32 vol_scalar_to_gain(Float32 s)
 {
-	if (s <= 0.0f) return 0.0f;            /* true silence at the bottom */
+	if (s <= 0.0f) return 0.0f;            /* silence at the bottom, not -64 dB */
 	if (s >= 1.0f) return 1.0f;
 	return powf(10.0f, vol_scalar_to_db(s) / 20.0f);
 }
-/* Set the control from a 0..1 scalar; updates the realtime gain too. */
 static void vol_set_scalar(Float32 s)
 {
 	if (s < 0.0f) s = 0.0f;
@@ -163,13 +142,10 @@ static void vol_set_scalar(Float32 s)
 	atomic_store_explicit(&gVolumeGain, vol_scalar_to_gain(s), memory_order_relaxed);
 }
 
-/*
- * Master output mute. A kAudioMuteControlClassID boolean control on the output
- * scope so the keyboard mute key / menu-bar mute work. gMuteValue is the reported
- * control state; gMuted is read on the realtime IO thread (atomic, no lock).
- */
-static UInt32          gMuteValue = 0;            /* control value, 0/1 */
-static _Atomic UInt32  gMuted     = 0;            /* read on IO thread */
+/* Output mute, so the mute key works. gMuteValue is the value the control
+ * reports. gMuted is the copy the IO thread reads. */
+static UInt32          gMuteValue = 0;
+static _Atomic UInt32  gMuted     = 0;
 
 static void mute_set(UInt32 v)
 {
@@ -179,23 +155,22 @@ static void mute_set(UInt32 v)
 }
 
 /*
- * Single-owner USB lifecycle. The engine claims the RK3 interface as soon as the
- * plugin loads — not only while audio streams — so the foot-controls MIDI relay
- * works with no audio. A supervisor thread (spawned in Initialize) opens the
- * engine, retries while the device is absent/claimed, and recycles it if the
- * device is unplugged. StartIO/StopIO then merely layer the isoc audio chains on
- * top via rk3h_audio_start/stop. All engine, gEngineOpen and gIOCount access is
- * under gStateMutex; the supervisor and StartIO both open only under that lock, so
- * the device is never opened twice. */
-static int       gEngineOpen = 0;       /* engine currently holds USB (under mutex) */
+ * The engine claims the device when the plug-in loads, not when audio starts,
+ * so the foot controls send MIDI with no audio running. A supervisor thread
+ * opens the engine, retries while the device is absent or claimed, and reopens
+ * it after an unplug. StartIO and StopIO only start and stop audio on top of
+ * that. gStateMutex guards the engine calls, gEngineOpen, gSupervisorUp and
+ * gIOCount, so the device is never opened twice.
+ */
+static int       gEngineOpen = 0;
 static pthread_t gSupervisor;
-static int       gSupervisorUp = 0;     /* supervisor thread spawned (under mutex) */
+static int       gSupervisorUp = 0;
 
 /*
  * Zero timestamps come from the engine's clock, which follows the device. Each
  * one is computed once and then only moves forward by whole periods; recomputing
  * it on every call from the moving clock model looks like jitter to the HAL.
- * gZeroSample < 0 means "not anchored yet" (set at the first StartIO).
+ * A negative gZeroSample means it has no anchor yet. StartIO sets that.
  */
 static os_unfair_lock gZeroLock = OS_UNFAIR_LOCK_INIT;
 static Float64 gZeroSample = -1.0;
@@ -212,7 +187,6 @@ static const AudioStreamBasicDescription kFormat = {
 	.mBitsPerChannel   = 32,
 };
 
-/* kFormat at the given sample rate (only mSampleRate varies — Float32 stereo). */
 static AudioStreamBasicDescription format_at_rate(Float64 rate)
 {
 	AudioStreamBasicDescription f = kFormat;
@@ -220,16 +194,14 @@ static AudioStreamBasicDescription format_at_rate(Float64 rate)
 	return f;
 }
 
-/* ===================================================================== *
- *  Engine USB supervisor (single-owner lifecycle)
- * ===================================================================== */
+/* ---- engine supervisor ------------------------------------------------ */
 
-/* Open the engine. MUST be called with gStateMutex held and gEngineOpen == 0.
- * rk3h_open is fast when the device is absent, so
- * holding the lock across it is cheap. Returns 1 on success. */
+/* Call with gStateMutex held and gEngineOpen at 0. rk3h_open returns at once
+ * when the device is absent, so holding the lock across it costs little.
+ * Returns 1 on success. */
 static int engine_open_locked(void)
 {
-	rk3h_tune(8, 16, kOutRequests);        /* 1 ms requests; capture depth costs no latency */
+	rk3h_tune(8, 16, kOutRequests);        /* 1 ms requests, 16 capture requests in flight */
 	if (!rk3h_open((int)gSampleRate))
 		return 0;
 	gEngineOpen = 1;
@@ -238,10 +210,10 @@ static int engine_open_locked(void)
 }
 
 /*
- * Acquire the RK3 as soon as the plugin loads and keep it: retry while it is
- * absent or claimed, and recycle the engine when it is unplugged. If it comes
- * back while an application still has IO running, audio resumes without the
- * application having to stop and start.
+ * Claims the device as soon as the plug-in loads and keeps it. It retries while
+ * the device is absent or claimed, and closes the engine when the device is
+ * unplugged. If the device comes back while an application still has IO
+ * running, audio resumes without the application having to stop and start.
  */
 static void *engine_supervisor(void *arg)
 {
@@ -249,25 +221,22 @@ static void *engine_supervisor(void *arg)
 	for (;;) {
 		pthread_mutex_lock(&gStateMutex);
 		if (gEngineOpen && rk3h_dead()) {
-			DLOG("supervisor: device gone — closing engine; reopen on attach");
-			rk3h_close();                  /* safe under live IO: reads and writes find no stream */
+			DLOG("supervisor: the device is gone, closing the engine until it returns");
+			rk3h_close();                  /* safe during IO: reads and writes find no stream */
 			gEngineOpen = 0;
 		}
 		if (!gEngineOpen && engine_open_locked() && gIOCount > 0) {
-			/* It came back while an application is still running IO: resume. The
-			 * engine keeps its clock, so sample time continues. */
+			/* The engine keeps its clock across a close, so sample time continues. */
 			DLOG("supervisor: device back during IO; audio %{public}s",
 			     rk3h_audio_start() ? "resumed" : "did not start");
 		}
 		pthread_mutex_unlock(&gStateMutex);
-		usleep(2 * 1000 * 1000);               /* 2 s poll */
+		usleep(2 * 1000 * 1000);
 	}
 	return NULL;
 }
 
-/* ===================================================================== *
- *  IUnknown / factory
- * ===================================================================== */
+/* ---- IUnknown ---------------------------------------------------------- */
 
 static HRESULT Drv_QueryInterface(void *inDriver, REFIID inUUID, LPVOID *outIf)
 {
@@ -298,8 +267,6 @@ static OSStatus Drv_Initialize(AudioServerPlugInDriverRef inDriver,
 	gHost = inHost;
 	DLOG("Initialize: rate=%.0f", gSampleRate);
 
-	/* Spawn the USB supervisor so the engine claims the RK3 (and the MIDI relay
-	 * goes live) without waiting for an audio client. */
 	pthread_mutex_lock(&gStateMutex);
 	if (!gSupervisorUp) {
 		if (pthread_create(&gSupervisor, NULL, engine_supervisor, NULL) == 0)
@@ -311,7 +278,7 @@ static OSStatus Drv_Initialize(AudioServerPlugInDriverRef inDriver,
 	return 0;
 }
 
-/* device-management ops we don't support (single hard-coded device) */
+/* The plug-in has one fixed device, so it creates and destroys none. */
 static OSStatus Drv_CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc,
 		const AudioServerPlugInClientInfo *c, AudioObjectID *out)
 { (void)d;(void)desc;(void)c;(void)out; return kAudioHardwareUnsupportedOperationError; }
@@ -324,12 +291,10 @@ static OSStatus Drv_RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObject
 		const AudioServerPlugInClientInfo *c)
 { (void)d;(void)o;(void)c; return 0; }
 /*
- * Apply a pending sample-rate change. The HAL calls this with IO stopped after a
- * SetPropertyData(NominalSampleRate) asked for a RequestDeviceConfigurationChange;
- * the requested rate is carried in inChangeAction (encoded as an integer Hz). We
- * update the live rate, retune the engine (new AUDIO_PARAMS/bpp take effect at the
- * next StartIO) and recompute the clock slope. The HAL re-reads the device/stream
- * formats afterwards and notifies clients.
+ * Applies a sample rate change. Core Audio calls this with IO stopped, after
+ * Drv_SetPropertyData asked for a configuration change. The change action
+ * argument carries the new rate in Hz. The engine uses the rate at the next
+ * StartIO. Core Audio reads the formats again afterwards and tells its clients.
  */
 static OSStatus Drv_PerformDeviceConfigChange(AudioServerPlugInDriverRef d,
 		AudioObjectID o, UInt64 a, void *i)
@@ -345,8 +310,6 @@ static OSStatus Drv_PerformDeviceConfigChange(AudioServerPlugInDriverRef d,
 	pthread_mutex_lock(&gStateMutex);
 	gSampleRate = newRate;
 	if (gEngineOpen) {
-		/* Audio is stopped here (HAL stops IO before a config change), so the new
-		 * rate is applied to the idle engine; it re-sends AUDIO_PARAMS at StartIO. */
 		if (!rk3h_set_rate((int)gSampleRate))
 			DLOG("PerformConfigChange: engine set_rate(%.0f) failed", gSampleRate);
 	}
@@ -358,9 +321,7 @@ static OSStatus Drv_AbortDeviceConfigChange(AudioServerPlugInDriverRef d,
 		AudioObjectID o, UInt64 a, void *i)
 { (void)d;(void)o;(void)a;(void)i; return 0; }
 
-/* ===================================================================== *
- *  Property helpers
- * ===================================================================== */
+/* ---- properties -------------------------------------------------------- */
 
 #define SET_CFSTRING(out, sz, str) do {                       \
 	if (out) *(CFStringRef *)(out) = CFStringCreateCopy(NULL, (str)); \
@@ -369,8 +330,6 @@ static OSStatus Drv_AbortDeviceConfigChange(AudioServerPlugInDriverRef d,
 
 static Boolean obj_is_stream(AudioObjectID o)
 { return o == kObjID_Stream_Input || o == kObjID_Stream_Output; }
-
-/* ---- HasProperty ----------------------------------------------------- */
 
 static Boolean Drv_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o,
 		pid_t c, const AudioObjectPropertyAddress *a)
@@ -487,8 +446,6 @@ static OSStatus Drv_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObject
 	return 0;
 }
 
-/* ---- GetPropertyDataSize -------------------------------------------- */
-
 static OSStatus Drv_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o,
 		pid_t c, const AudioObjectPropertyAddress *a,
 		UInt32 qs, const void *q, UInt32 *outSize)
@@ -574,8 +531,6 @@ static OSStatus Drv_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjec
 	}
 	return kAudioHardwareUnknownPropertyError;
 }
-
-/* ---- GetPropertyData ------------------------------------------------ */
 
 static OSStatus Drv_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o,
 		pid_t c, const AudioObjectPropertyAddress *a,
@@ -757,7 +712,7 @@ static OSStatus Drv_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 		r->mMinimum = kMinVolumeDB; r->mMaximum = kMaxVolumeDB; return 0;
 	}
 	case kAudioLevelControlPropertyConvertScalarToDecibels:
-		/* in/out: caller passes a scalar in *out, we replace it with dB */
+		/* The caller passes the scalar in *out and gets decibels back in it. */
 		*outSize = sizeof(Float32);
 		*(Float32 *)out = vol_scalar_to_db(*(Float32 *)out); return 0;
 	case kAudioLevelControlPropertyConvertDecibelsToScalar:
@@ -773,7 +728,7 @@ static OSStatus Drv_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 		*outSize = sizeof(UInt32); *(UInt32 *)out = 1; return 0;
 	case kAudioStreamPropertyDirection:
 		*outSize = sizeof(UInt32);
-		*(UInt32 *)out = (o == kObjID_Stream_Input) ? 1 : 0;  /* 1=input */
+		*(UInt32 *)out = (o == kObjID_Stream_Input) ? 1 : 0;  /* 1 is input */
 		return 0;
 	case kAudioStreamPropertyTerminalType:
 		*outSize = sizeof(UInt32);
@@ -820,10 +775,9 @@ static OSStatus Drv_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 		if (!rate_is_supported(req))
 			return kAudioHardwareIllegalOperationError;
 		if (req == gSampleRate)
-			return 0;                       /* no change */
-		/* Defer the actual switch to the HAL's config-change cycle: it stops IO,
-		 * then calls Drv_PerformDeviceConfigChange where we apply the new rate.
-		 * The requested rate rides along in the change-action argument. */
+			return 0;
+		/* Core Audio stops IO and then calls Drv_PerformDeviceConfigChange,
+		 * which applies the rate. The change action argument carries it. */
 		if (gHost && gHost->RequestDeviceConfigurationChange)
 			gHost->RequestDeviceConfigurationChange(gHost, kObjID_Device,
 					(UInt64)req, NULL);
@@ -836,8 +790,7 @@ static OSStatus Drv_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 		Float32 v = *(const Float32 *)in;
 		vol_set_scalar(a->mSelector == kAudioLevelControlPropertyDecibelValue
 			       ? vol_db_to_scalar(v) : v);
-		/* The scalar and decibel values track each other, so notify both so any
-		 * observing UI (menu slider, Audio MIDI Setup) refreshes. */
+		/* Setting either value changes the other, so both are announced. */
 		if (gHost && gHost->PropertiesChanged) {
 			const AudioObjectPropertyAddress changed[2] = {
 				{ kAudioLevelControlPropertyScalarValue,
@@ -866,14 +819,12 @@ static OSStatus Drv_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 		return 0;
 	}
 	case kAudioStreamPropertyIsActive:
-		return 0;   /* always active */
+		return 0;   /* the streams are always active */
 	}
 	return kAudioHardwareUnsupportedOperationError;
 }
 
-/* ===================================================================== *
- *  IO
- * ===================================================================== */
+/* ---- IO ---------------------------------------------------------------- */
 
 static OSStatus Drv_StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 c)
 {
@@ -881,9 +832,8 @@ static OSStatus Drv_StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt3
 	OSStatus rc = 0;
 	pthread_mutex_lock(&gStateMutex);
 	if (gIOCount == 0) {
-		/* The supervisor normally has the engine open already; if not (device
-		 * just appeared and we beat the 2 s poll), open it now under the lock —
-		 * same lock the supervisor opens under, so no double-open race. */
+		/* The supervisor usually has the engine open already. If the device
+		 * appeared within its last 2 s poll, open it here under the same lock. */
 		if (!gEngineOpen)
 			engine_open_locked();
 		if (!gEngineOpen) {
@@ -894,7 +844,7 @@ static OSStatus Drv_StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt3
 			rc = kAudioHardwareNotRunningError;
 		} else {
 			os_unfair_lock_lock(&gZeroLock);
-			gZeroSample = -1.0;            /* anchor to the engine clock on the next call */
+			gZeroSample = -1.0;            /* Drv_GetZeroTimeStamp anchors to the engine clock on its next call */
 			os_unfair_lock_unlock(&gZeroLock);
 			gIOCount = 1;
 			DLOG("StartIO: audio running");
@@ -911,8 +861,8 @@ static OSStatus Drv_StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32
 	(void)d;(void)o;(void)c;
 	pthread_mutex_lock(&gStateMutex);
 	if (gIOCount > 0 && --gIOCount == 0) {
-		/* Stop only audio; the engine keeps USB + the MIDI relay up, and keeps
-		 * streaming silence for a few seconds in case IO starts again. */
+		/* The engine keeps the device and the foot controls. It also streams
+		 * silence for a few seconds, in case IO starts again. */
 		rk3h_audio_stop();
 		DLOG("StopIO: audio stopped (engine + MIDI stay up)");
 	}
@@ -969,14 +919,14 @@ static OSStatus Drv_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o,
 	if (op == kAudioServerPlugInIOOperationReadInput) {
 		rk3h_read_input(i->mInputTime.mSampleTime, (float *)mainBuf, (int)nf);
 	} else if (op == kAudioServerPlugInIOOperationWriteMix) {
-		/* Apply the master output mute and volume to the mix in place (WriteMix is
-		 * in-place per Drv_WillDoIOOperation) before handing it to the engine. */
+		/* Drv_WillDoIOOperation declares WriteMix in place, so the gain is
+		 * applied to the buffer Core Audio handed over. */
 		Float32 gain = atomic_load_explicit(&gVolumeGain, memory_order_relaxed);
 		if (atomic_load_explicit(&gMuted, memory_order_relaxed))
 			gain = 0.0f;
 		if (gain != 1.0f) {
 			float *m = (float *)mainBuf;
-			UInt32 n = nf * 2;            /* stereo interleaved */
+			UInt32 n = nf * 2;            /* interleaved stereo */
 			for (UInt32 k = 0; k < n; k++) m[k] *= gain;
 		}
 		rk3h_write_output(i->mOutputTime.mSampleTime, (const float *)mainBuf, (int)nf);
@@ -988,9 +938,7 @@ static OSStatus Drv_EndIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o
 		UInt32 c, UInt32 op, UInt32 nf, const AudioServerPlugInIOCycleInfo *i)
 { (void)d;(void)o;(void)c;(void)op;(void)nf;(void)i; return 0; }
 
-/* ===================================================================== *
- *  Factory
- * ===================================================================== */
+/* ---- factory ----------------------------------------------------------- */
 
 void *RK3DeviceFactory(CFAllocatorRef allocator, CFUUIDRef typeID);
 void *RK3DeviceFactory(CFAllocatorRef allocator, CFUUIDRef typeID)

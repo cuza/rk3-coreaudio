@@ -3,14 +3,14 @@ import SwiftUI
 import CoreMIDI
 import UniformTypeIdentifiers
 
-// MARK: - Helper process (src/tools/rk3midihelper.c)
+// MARK: - Helper process (helper/main.c)
 
 enum Helper {
     static let label = "dev.cuza.rk3.midihelper"
-    static let calPort: UInt16 = 17892   // RK3_CTL_UDP_PORT in src/rk3_midi.h
+    static let calPort: UInt16 = 17892   // RK3_CTL_UDP_PORT in driver/rk3_ports.h
     static let calSeconds = 6.5          // helper captures for RK3_CAL_MS = 6000
 
-    // Same as src/tools/rk3-reload-config: SIGHUP makes the helper re-read midi.conf.
+    // SIGHUP makes the helper read midi.conf again.
     static func reload() -> Bool {
         run("/bin/launchctl", ["kill", "HUP", "gui/\(getuid())/\(label)"]) ||
             run("/usr/bin/pkill", ["-HUP", "-x", "rk3midihelper"])

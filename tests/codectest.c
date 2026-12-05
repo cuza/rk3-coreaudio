@@ -1,19 +1,15 @@
 /*
- * codectest.c — unit test for the mode-2 packet codec (no hardware needed).
- *
- * Verifies:
- *   1. capture deinterleave recovers data bytes in order, skips check bytes,
- *      and validates correct check bytes with no panic;
- *   2. a corrupted check byte raises input_panic (and zeroes audio);
- *   3. playback places audio bytes in order and writes correct check bytes
- *      at the expected positions.
+ * Unit test for the packet codec. No hardware needed. It checks that capture
+ * recovers the data bytes in order and accepts valid check bytes, that a wrong
+ * check byte raises input_panic, and that playback places the data bytes in
+ * order with the check bytes where the device expects them.
  */
 
 #include "../driver/codec_mode2.h"
 #include <stdio.h>
 #include <string.h>
 
-#define BPP 88   /* 48 kHz / 24-bit, n_streams=1 (matches handshake output) */
+#define BPP 88   /* bytes per packet at 48 kHz */
 
 static int failures;
 #define CHECK(cond, msg) do { \
@@ -22,16 +18,16 @@ static int failures;
 
 static uint8_t checkbyte0(int i) { return (uint8_t)((~(i >> 2)) & 1); }
 
-/* Build a capture-layout packet: [chk][d0][d1][d2] per 4-byte group.
- * Data bytes carry a known counter; returns number of data bytes placed. */
+/* Build a capture packet whose data bytes count up from 0x10. Returns the
+ * number of data bytes. */
 static int build_capture_packet(uint8_t *usb, int len)
 {
 	int data_count = 0;
 	for (int i = 0; i < len; i++) {
 		if ((i & 3) == 0)
-			usb[i] = checkbyte0(i);            /* valid check byte */
+			usb[i] = checkbyte0(i);
 		else
-			usb[i] = (uint8_t)(0x10 + data_count++); /* known data */
+			usb[i] = (uint8_t)(0x10 + data_count++);
 	}
 	return data_count;
 }
@@ -46,7 +42,7 @@ static void test_capture_roundtrip(void)
 	int pos = 0;
 	struct caiaq_codec c;
 	caiaq_codec_reset(&c);
-	c.first_packet = 0; /* validate immediately */
+	c.first_packet = 0; /* validate from the first byte */
 
 	caiaq_capture_mode2(&c, usb, BPP, pcm, &pos, sizeof(pcm));
 
@@ -66,7 +62,7 @@ static void test_capture_panic(void)
 	printf("test_capture_panic\n");
 	uint8_t usb[BPP];
 	build_capture_packet(usb, BPP);
-	usb[8] ^= 0x01; /* corrupt a check byte (group at i=8) */
+	usb[8] ^= 0x01; /* the check byte of the third group */
 
 	uint8_t pcm[4096];
 	int pos = 0;
@@ -93,10 +89,10 @@ static void test_playback_layout(void)
 
 	caiaq_playback_mode2(&c, usb, BPP, pcm, &pos, sizeof(pcm));
 
-	/* Re-walk the same index pattern to classify each byte. */
+	/* Walk the packet the way the encoder does: data bytes, with a check
+	 * byte at every index whose low two bits are 2. */
 	int i = 0, data_idx = 0, ok_data = 1, ok_check = 1, ndata = 0;
 	while (i < BPP) {
-		/* data byte */
 		if (usb[i] != (uint8_t)(0x80 + (data_idx & 0x3f))) ok_data = 0;
 		data_idx++; ndata++; i++;
 		if (i < BPP && (i & 3) == 2) {

@@ -1,21 +1,18 @@
 /*
- * rk3_host.h: RigKontrol 3 engine on the IOUSBHost framework.
+ * rk3_host.h: the engine that streams audio to and from the Rig Kontrol 3
+ * through the IOUSBHost framework.
  *
- * Replaces rk3_engine.c (IOUSBLib on a CFRunLoop). The differences that matter:
- *
- *   - Isochronous requests are 1 ms (RK3H_NP microframes) on a serial dispatch
- *     queue, where the old engine needed 2-4 ms requests.
- *   - The rings are indexed by sample time, not used as FIFOs. Core Audio
- *     reads and writes at the sample times of its IO cycle, the USB side reads
- *     and writes at its own frame counters, and nothing has a standing fill to
- *     regulate. Latency is the safety offsets plus the converters, the same on
- *     every start.
+ *   - Isochronous requests are 1 ms each, on a serial dispatch queue.
+ *   - The rings are indexed by sample time. Core Audio reads and writes at the
+ *     sample times of its IO cycle, the USB side at its own frame counters,
+ *     and no fill level exists to regulate. Latency is the two safety offsets
+ *     plus the converters, the same on every start.
  *   - The clock is a delay-locked loop over the USB completion timestamps of
- *     the capture stream, so the device is the clock master and Core Audio's
- *     zero timestamps follow it. There is no fill servo.
+ *     the capture stream. The device is the clock master and Core Audio's zero
+ *     timestamps follow it.
  *
  * One device, one engine: the state is global. All USB work and completions
- * run on one queue; the IO-thread calls (clock, read, write) take no queue.
+ * run on one queue. The IO thread's calls (clock, read, write) take no queue.
  */
 
 #ifndef RK3_HOST_H

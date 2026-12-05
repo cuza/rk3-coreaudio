@@ -1,4 +1,4 @@
-/* rk3_midi.c — see rk3_midi.h */
+/* rk3_midi.c: see rk3_midi.h. */
 
 #include "rk3_midi.h"
 
@@ -12,31 +12,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>          /* strcasecmp */
+#include <strings.h>
 #include <unistd.h>
-#include <time.h>             /* clock_gettime (hold timers) */
-#include <limits.h>           /* INT_MAX/INT_MIN (calibration) */
+#include <time.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
-#include <sys/stat.h>         /* mkdir (config dir) */
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
-/* ---- configurable mapping ------------------------------------------- */
-/*
- * The defaults below reproduce the old hardcoded mapping. They can be
- * overridden at startup by ~/.config/rk3/midi.conf (rk3_midi_load_config);
- * a missing file just keeps these. See cfg_defaults() / rk3_midi_load_config().
- */
+/* ---- mapping ----------------------------------------------------------- */
 
-#define RK3_N_BUTTONS  9             /* keycode_rk3 has 9 (input.c:33) */
-#define RK3_N_ANALOG   3             /* ABS_X/Y/Z (input.c:226) */
+#define RK3_N_BUTTONS  9             /* foot switches, eight on the deck and one under the treadle */
+#define RK3_N_ANALOG   3             /* pedal inputs: two rear jacks and the treadle */
 /* A rear jack can carry a footswitch instead of a pedal (`jack exp1 = ...`). It
  * then behaves as one more button, after the nine real ones: exp1, then exp2. */
 #define RK3_N_BTN_ALL  (RK3_N_BUTTONS + 2)
-#define RK3_CC_OFF     (-1)          /* sentinel: control disabled (CC 0 is valid) */
-#define RK3_HOLD_MS    350           /* default long-press threshold (ms) */
+#define RK3_CC_OFF     (-1)          /* no number set. 0 is a valid CC. */
+#define RK3_HOLD_MS    350           /* default long-press threshold */
 #define RK3_FRAME_REPEAT_MS 250       /* the LED frame is sent again this often */
 
 /* Message a control sends (config keyword in parentheses). */
@@ -57,43 +52,46 @@ enum rk3_type {
 #define RK3_HAS_VALUE(t)  ((t) >= RK3_T_CC && (t) <= RK3_T_SONGPOS)
 #define RK3_IS_14BIT(t)   ((t) == RK3_T_PITCHBEND || (t) == RK3_T_SONGPOS)
 
-/* Button behaviour (config keyword in parentheses). `value` and `rest` are the
- * two values a button sends, 127 and 0 unless set.
- *   GATE     (momentary, gate)  press -> value, release -> rest       [default]
- *   TOGGLE   (toggle)   each action flips a latch and sends value or rest
- *   TRIGGER  (trigger)  each action sends value; nothing on the other edge
- *   INC      (inc)      each action adds `step` to the last value sent, within
- *                       min..max; with `wrap` it wraps round, else it stops
- *   HOLD     (hold)     gate on the main number; held past `time` ms it ALSO
- *                       sends value on the `long` number, rest on release
- *   TAP      (tap)      released before `time` ms: pulse the main number; held
- *                       past it: pulse the `long` number. A pulse is value, rest.
- * The "action" of toggle, trigger and inc is the press, or the release with `up`. */
+/* Button behaviour, with the config keyword in parentheses. `value` and `rest`
+ * are the two values a button sends, 127 and 0 unless set.
+ *   GATE     (momentary, gate)  The press sends value, the release sends rest.
+ *                       This is the default.
+ *   TOGGLE   (toggle)   Each action flips a latch and sends value or rest.
+ *   TRIGGER  (trigger)  Each action sends value. The other edge sends nothing.
+ *   INC      (inc)      Each action adds `step` to the last value sent, within
+ *                       min..max. With `wrap` it starts over at the other end.
+ *                       Without it the value stops at the end.
+ *   HOLD     (hold)     A gate on the main number. Held past `time` ms it also
+ *                       sends value on the `long` number, and rest on release.
+ *   TAP      (tap)      Released before `time` ms, it pulses the main number.
+ *                       Held past it, it pulses the `long` number. A pulse is
+ *                       value followed by rest.
+ * The action of toggle, trigger and inc is the press, or the release with `up`. */
 enum rk3_btn_mode { RK3_MOMENTARY = 0, RK3_TOGGLE, RK3_HOLD, RK3_TAP, RK3_TRIGGER, RK3_INC };
 
 struct rk3_btn {
-	int mode;        /* enum rk3_btn_mode */
+	int mode;
 	int type;
 	int cc;          /* CC or note number */
-	int cc2;         /* HOLD/TAP long-press number; RK3_CC_OFF = none */
+	int cc2;         /* HOLD/TAP long-press number, or RK3_CC_OFF */
 	int hold_ms;     /* HOLD/TAP threshold in ms */
 	int ch;          /* 0..15, or -1 for the global channel */
 	int on, off;     /* `value` and `rest` */
-	int lo, hi, step, wrap;   /* INC */
+	int lo, hi, step, wrap;   /* INC range, step and wrap */
 	int on_up;
 	int led_in;      /* LED follows MIDI from the host, not the switch */
 };
 
 struct rk3_axis {
-	int type;        /* enum rk3_type; RK3_T_OFF = no continuous output */
+	int type;        /* RK3_T_OFF sends no position */
 	int cc;          /* CC or note number */
 	int ch;          /* 0..15, or -1 for the global channel */
-	int out_min, out_max;   /* output at rest and at full; min > max inverts. -1 = full scale */
+	int out_min, out_max;   /* output at rest and at full. min above max inverts. -1 is full scale. */
 	int dead;        /* percent of the calibrated range ignored at each end */
 	int min, max;    /* raw ADC values at rest and at full */
-	int sw_cc;       /* derived on/off switch CC; RK3_CC_OFF = none */
-	int sw_on;       /* switch -> ON  when position >= sw_on  (0..127) */
-	int sw_off;      /* switch -> OFF when position <  sw_off (hysteresis gap) */
+	int sw_cc;       /* CC of the switch derived from the position, or RK3_CC_OFF */
+	int sw_on;       /* the switch turns on at this position, 0..127 */
+	int sw_off;      /* and off below this one. The gap is hysteresis. */
 };
 
 /* What the four digits show (config keyword in parentheses). */
@@ -104,27 +102,28 @@ enum rk3_display {
 };
 
 struct rk3_cfg {
-	int channel;                          /* 0..15 (MIDI channel 1..16 minus 1) */
-	int to_usb, to_jack;                  /* where the messages go: the CoreMIDI source, the MIDI OUT jack */
+	int channel;                          /* 0..15, the default for every control */
+	int to_usb, to_jack;                  /* send to the CoreMIDI source, to the MIDI OUT jack */
 	int display;
 	struct rk3_btn  btn[RK3_N_BTN_ALL];   /* indexed by firmware bit, then the two jacks */
 	int jack_sw[RK3_N_ANALOG];            /* this axis is a footswitch, button RK3_N_BUTTONS + axis */
-	struct rk3_axis axis[RK3_N_ANALOG];   /* indexed by axis */
+	struct rk3_axis axis[RK3_N_ANALOG];
 };
 
-/* Physical silkscreen label P1..P9 -> firmware IO bit (0-based). The RK3 reports
- * its switches scrambled vs the labels (hardware-confirmed): physical P1..P9 fire
- * bits 4,5,6,7,0,1,2,3,8. Config addresses buttons by their printed label; this
- * maps label N (1..9) to the bit index the decoder works in (and the inverse). */
+/* The device does not report its switches in the order printed on it. The
+ * switches labelled 1..9 arrive as bits 4, 5, 6, 7, 0, 1, 2, 3, 8. The config
+ * file uses the printed labels. These tables convert a label to the bit the
+ * decoder works with, and back. */
 static const int kLabelToBit[RK3_N_BUTTONS] = { 4, 5, 6, 7, 0, 1, 2, 3, 8 };
 static const int kBitToLabel[RK3_N_BUTTONS] = { 5, 6, 7, 8, 1, 2, 3, 4, 9 };
 
-/* Axis index <-> config pedal name. axis0/1 = rear EXP jacks, axis2 = treadle. */
+/* Config name of each axis. Axes 0 and 1 are the rear jacks, axis 2 the treadle. */
 static const char *kAxisName[RK3_N_ANALOG] = { "exp1", "exp2", "treadle" };
 
-/* Built-in defaults: physical Pn -> CC(19+n), gate, 127 / 0; treadle -> CC11,
- * raw 40..270 (measured; it does not swing the full 0..1023); rear jacks ->
- * CC12 / CC13, full 0..1023 (calibrate per pedal). No derived switch. */
+/* The mapping without a config file. Switch n sends CC 19 + n as a gate, 127
+ * and 0. The treadle sends CC 11 over raw readings 40..270, since it does not
+ * swing the full 0..1023. The rear jacks send CC 12 and CC 13 over 0..1023
+ * until a pedal is calibrated. No derived switch. */
 static void cfg_defaults(struct rk3_cfg *c)
 {
 	static const int dflt_bit_cc[RK3_N_BUTTONS] =
@@ -171,43 +170,43 @@ struct rk3_midi {
 	pthread_mutex_t lock;                  /* the receive loop and CoreMIDI's thread share all of this */
 	int verbose;
 
-	struct rk3_cfg cfg;                    /* mapping (defaults + config file) */
+	struct rk3_cfg cfg;                    /* the defaults plus the config file */
 
 	int      have_buttons;
-	uint8_t  button_state[RK3_N_BTN_ALL];  /* last raw bit 0/1 */
-	uint8_t  toggle_on[RK3_N_BTN_ALL];     /* TOGGLE latch state */
-	uint8_t  hold_pending[RK3_N_BTN_ALL];  /* HOLD/TAP: down, timer running */
+	uint8_t  button_state[RK3_N_BTN_ALL];  /* last reported state, 0 or 1 */
+	uint8_t  toggle_on[RK3_N_BTN_ALL];     /* TOGGLE latch */
+	uint8_t  hold_pending[RK3_N_BTN_ALL];  /* HOLD/TAP: held, timer running */
 	uint8_t  hold_fired[RK3_N_BTN_ALL];    /* HOLD/TAP: long action already sent */
-	uint64_t press_ms[RK3_N_BTN_ALL];      /* HOLD/TAP: press timestamp (ms) */
+	uint64_t press_ms[RK3_N_BTN_ALL];      /* HOLD/TAP: time of the press */
 	int      inc_val[RK3_N_BTN_ALL];       /* INC: last value sent */
 	int      fb_val[RK3_N_BTN_ALL];        /* last value the host sent for this control */
-	int      state_loaded, state_dirty;    /* toggle and inc state kept in a file next to the config */
-	int8_t   jack_rest[RK3_N_ANALOG];      /* jack as switch: which end is "released"; -1 = not seen yet */
-	int      disp_prog;                    /* last Program Change, -1 = none yet */
+	int      state_loaded, state_dirty;    /* toggle and inc state, kept in a file next to the config */
+	int8_t   jack_rest[RK3_N_ANALOG];      /* jack as switch: which end is "released", -1 until seen */
+	int      disp_prog;                    /* last Program Change, -1 until one is seen */
 	int      disp_val;                     /* value to show until disp_until */
 	uint64_t disp_until;
 
 	int     have_analog;
 	int     analog_val[RK3_N_ANALOG];      /* last value sent */
 	int     analog_sent_raw[RK3_N_ANALOG]; /* raw reading at that send (hysteresis) */
-	int     analog_raw[RK3_N_ANALOG];      /* last raw, for -v on-change print */
-	uint8_t analog_sw[RK3_N_ANALOG];       /* derived switch state 0/1 */
+	int     analog_raw[RK3_N_ANALOG];      /* last raw reading printed in verbose mode */
+	uint8_t analog_sw[RK3_N_ANALOG];       /* derived switch state */
 
-	/* live calibration capture (rk3_midi_calib_begin/finish) */
-	int     calib_axis;                    /* axis under capture, -1 = none */
+	/* calibration in progress */
+	int     calib_axis;                    /* axis being measured, -1 for none */
 	int     calib_lo, calib_hi, calib_n;
 
-	/* display and LEDs: a frame to the engine's LED port (rk3_midi_enable_clock_sync) */
+	/* display and LEDs */
 	MIDIEndpointRef dest;                  /* virtual destination: beat clock and feedback from the host */
-	int      led_fd;                       /* connected UDP -> engine LED port; -1 */
-	unsigned clk;                          /* 0xF8 pulses since last downbeat reset */
-	int      dot;                          /* beat flash: decimal point after "Con" */
+	int      led_fd;                       /* UDP socket connected to the driver's LED port, or -1 */
+	unsigned clk;                          /* clock pulses since the last downbeat */
+	int      dot;                          /* beat flash: the decimal point after "Con" */
 	uint8_t  frame[RK3_FRAME_LEN];
 	uint64_t frame_ms;
 
-	/* the DIN jacks (rk3_midi_enable_jacks) */
+	/* the DIN jacks */
 	MIDIEndpointRef jack_in, jack_out;     /* source fed by MIDI IN, destination for MIDI OUT */
-	int      jack_fd;                      /* connected UDP -> engine MIDI out port; -1 */
+	int      jack_fd;                      /* UDP socket connected to the driver's MIDI out port, or -1 */
 	struct rk3_midi_parser jack_parser;
 };
 
@@ -284,11 +283,12 @@ static int btn_led(const struct rk3_midi *m, int i)
 	return b->led_in ? m->fb_val[i] != 0 : m->button_state[i];
 }
 
-/* The frame the engine sends as WRITE_IO: four display digits (segments a..g in
- * bits 0..6, decimal point bit 7), then the switch LEDs. LED n sits at the
- * firmware bit of switch n: byte 4 holds bits 0..7, byte 5 bit 0 the ninth.
- * Sent on change and again every RK3_FRAME_REPEAT_MS, since a datagram can be
- * lost and the device forgets it all when it is replugged. */
+/* The frame the driver writes to the device: four display digits, with
+ * segments a..g in bits 0..6 and the decimal point in bit 7, then the switch
+ * LEDs. LED n sits at the firmware bit of switch n. Byte 4 holds bits 0..7 and
+ * byte 5 bit 0 the ninth. The frame goes out on change and again every
+ * RK3_FRAME_REPEAT_MS, because a datagram can be lost and the device forgets
+ * the frame when it is replugged. */
 static void leds_update(struct rk3_midi *m)
 {
 	static const uint8_t seg[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
@@ -322,7 +322,7 @@ void rk3_midi_led_frame(struct rk3_midi *m, uint8_t out[RK3_FRAME_LEN])
 	memcpy(out, m->frame, RK3_FRAME_LEN);
 }
 
-/* ---- decoders (ported from Linux input.c) --------------------------- */
+/* ---- switches and pedals ------------------------------------------------ */
 
 static void btn_send(struct rk3_midi *m, int i, int num, int val)
 {
@@ -352,7 +352,7 @@ static void btn_action(struct rk3_midi *m, int i)
 	m->state_dirty = 1;
 }
 
-/* One button edge through its configured mode. pressed=1 press, 0 release. */
+/* One press (pressed = 1) or release (pressed = 0) through the button's mode. */
 static void btn_edge(struct rk3_midi *m, int i, int pressed)
 {
 	struct rk3_btn *b = &m->cfg.btn[i];
@@ -370,7 +370,7 @@ static void btn_edge(struct rk3_midi *m, int i, int pressed)
 			btn_action(m, i);
 		break;
 
-	case RK3_HOLD:                                   /* gate + extra on hold */
+	case RK3_HOLD:                                   /* gate, plus the long-press number when held */
 		if (pressed) {
 			btn_send(m, i, b->cc, b->on);
 			m->press_ms[i]     = now_ms();
@@ -385,7 +385,7 @@ static void btn_edge(struct rk3_midi *m, int i, int pressed)
 		}
 		break;
 
-	case RK3_TAP:                                    /* tap vs hold, release-fired tap */
+	case RK3_TAP:                                    /* tap or hold. The tap fires on release. */
 		if (pressed) {
 			m->press_ms[i]     = now_ms();
 			m->hold_pending[i] = 1;
@@ -408,31 +408,29 @@ static void btn_edge(struct rk3_midi *m, int i, int pressed)
 	}
 }
 
-/* payload = EP1 buffer without the leading command byte. */
+/* `p` is a READ_IO report without its command byte: one bit per switch. */
 static void handle_io(struct rk3_midi *m, const uint8_t *p, int len)
 {
 	for (int i = 0; i < RK3_N_BUTTONS; i++) {
 		int byte = i / 8;
 		if (byte >= len)
 			break;
-		uint8_t bit = (p[byte] >> (i % 8)) & 1;   /* input.c:317 */
+		uint8_t bit = (p[byte] >> (i % 8)) & 1;
 
-		if (!m->have_buttons) {           /* first report: seed, fire nothing */
+		/* The first report only records the state, so a switch that is held
+		 * when the helper starts does not fire. */
+		if (!m->have_buttons) {
 			m->button_state[i] = bit;
 			continue;
 		}
 		if (bit == m->button_state[i])
-			continue;                 /* no edge */
+			continue;
 		m->button_state[i] = bit;
 		btn_edge(m, i, bit);
 	}
 	m->have_buttons = 1;
 }
 
-/* Fire HOLD/TAP long actions once a held button crosses its threshold, and
- * keep the LED frame fresh. The caller must invoke this regularly (the device
- * only reports on change, so a held button generates no packets to drive the
- * timer otherwise). */
 void rk3_midi_tick(struct rk3_midi *m, int verbose)
 {
 	if (!m)
@@ -449,7 +447,7 @@ void rk3_midi_tick(struct rk3_midi *m, int verbose)
 		if (t - m->press_ms[i] < (uint64_t)b->hold_ms)
 			continue;
 
-		m->hold_fired[i] = 1;             /* threshold crossed, still held */
+		m->hold_fired[i] = 1;             /* past the threshold and still held */
 		if (b->cc2 == RK3_CC_OFF)
 			continue;
 		btn_send(m, i, b->cc2, b->on);
@@ -462,16 +460,18 @@ void rk3_midi_tick(struct rk3_midi *m, int verbose)
 	pthread_mutex_unlock(&m->lock);
 }
 
+/* `p` is a READ_ANALOG report without its command byte: one big-endian 16-bit
+ * reading per axis. */
 static void handle_analog(struct rk3_midi *m, const uint8_t *p, int len)
 {
 	for (int a = 0; a < RK3_N_ANALOG; a++) {
-		int off = a * 2;                          /* input.c:208 */
+		int off = a * 2;
 		if (off + 1 >= len)
 			break;
-		int raw = (p[off] << 8) | p[off + 1];     /* big-endian */
+		int raw = (p[off] << 8) | p[off + 1];
 		struct rk3_axis *ax = &m->cfg.axis[a];
 
-		if (m->calib_axis == a) {                 /* live calibration capture */
+		if (m->calib_axis == a) {
 			if (raw < m->calib_lo) m->calib_lo = raw;
 			if (raw > m->calib_hi) m->calib_hi = raw;
 			m->calib_n++;
@@ -496,8 +496,8 @@ static void handle_analog(struct rk3_midi *m, const uint8_t *p, int len)
 
 		int mapped = (ax->type != RK3_T_OFF || ax->sw_cc != RK3_CC_OFF);
 
-		/* Print every axis on raw change (even unmapped ones) so the pedal
-		 * jacks can be probed/calibrated with -v. Threshold drops ADC jitter. */
+		/* Verbose mode prints every axis, mapped or not, so a pedal in a jack can
+		 * be checked. A change of 3 or less is ADC noise and is not printed. */
 		if (m->verbose && (!m->have_analog ||
 				   abs(raw - m->analog_raw[a]) > 3)) {
 			printf("  analog%d raw=%4d%s\n", a, raw,
@@ -529,7 +529,7 @@ static void handle_analog(struct rk3_midi *m, const uint8_t *p, int len)
 			}
 		}
 
-		/* derived on/off switch (hysteresis: ON at >=sw_on, OFF at <sw_off) */
+		/* the switch derived from the position */
 		if (ax->sw_cc != RK3_CC_OFF) {
 			int pos = (int)lround(f * 127);
 			uint8_t sw = m->analog_sw[a];
@@ -592,11 +592,11 @@ static void state_load(struct rk3_midi *m)
 
 /* ---- feedback from the host -------------------------------------------- */
 
-/* One channel message the host sent to our destination. A control with the same
- * type, channel and number takes it as its new state: a toggle sets its latch
- * (on from the midpoint between rest and value), the others keep the value for
- * `led in`. This is how the LEDs follow an amp simulator that is switched from
- * its own window. */
+/* One channel message the host sent to the destination. A control with the same
+ * type, channel and number takes it as its new state. A toggle sets its latch,
+ * on from the midpoint between rest and value. The other modes keep the value
+ * for `led in`. This is how the LEDs follow an amp simulator that is switched
+ * from its own window. */
 static void feedback_msg(struct rk3_midi *m, int type, int ch, int num, int val)
 {
 	if (type == RK3_T_PROGRAM)
@@ -608,7 +608,7 @@ static void feedback_msg(struct rk3_midi *m, int type, int ch, int num, int val)
 		if (RK3_HAS_NUMBER(type) && b->cc != num)
 			continue;
 		m->state_dirty = 1;
-		if (type == RK3_T_PROGRAM) {             /* a program is "on" when it is this button's */
+		if (type == RK3_T_PROGRAM) {             /* a program is on while it is this button's */
 			m->toggle_on[i] = val == b->on;
 			m->fb_val[i] = val == b->on;
 			continue;
@@ -648,13 +648,13 @@ void rk3_midi_feedback(struct rk3_midi *m, const uint8_t *d, int n)
 		case 0xE0: feedback_msg(m, RK3_T_PITCHBEND, ch, 0, d[j + 1] | d[j + 2] << 7); break;
 		default: break;
 		}
-		if (st == 0xF8) {                                /* timing clock: 24 a beat */
+		if (st == 0xF8) {                                /* timing clock, 24 to a beat */
 			unsigned phase = m->clk++ % 24;
-			if (phase == 0) m->dot = 1;                  /* a brief flash on the beat */
+			if (phase == 0) m->dot = 1;                  /* a short flash on the beat */
 			else if (phase == 2) m->dot = 0;
-		} else if (st == 0xFA || st == 0xFB) {           /* start, continue: align the downbeat */
+		} else if (st == 0xFA || st == 0xFB) {           /* start or continue: the next pulse is the downbeat */
 			m->clk = 0;
-		} else if (st == 0xFC) {                         /* stop: leave a clean "Con" */
+		} else if (st == 0xFC) {                         /* stop: back to a plain "Con" */
 			m->clk = 0;
 			m->dot = 0;
 		}
@@ -668,7 +668,7 @@ void rk3_midi_feedback(struct rk3_midi *m, const uint8_t *d, int n)
 
 int rk3_midi_parse(struct rk3_midi_parser *p, uint8_t b, uint8_t out[3])
 {
-	if (b >= 0xF8) {                         /* real time: anywhere, changes nothing */
+	if (b >= 0xF8) {                         /* real time: allowed anywhere, changes no state */
 		out[0] = b;
 		return 1;
 	}
@@ -719,7 +719,7 @@ static void handle_jack_in(struct rk3_midi *m, const uint8_t *p, int len)
 	}
 }
 
-/* CoreMIDI thread. The engine takes up to 61 bytes per datagram. */
+/* Runs on a CoreMIDI thread. The driver takes up to 61 bytes per datagram. */
 static void jack_out_read(const MIDIPacketList *pl, void *refCon, void *srcRef)
 {
 	(void)srcRef;
@@ -782,7 +782,7 @@ void rk3_midi_dispatch(struct rk3_midi *m, const uint8_t *buf, int len,
 			handle_jack_in(m, buf + 3, buf[2]);
 		break;
 	default:
-		break;   /* device-info / audio replies: not ours */
+		break;   /* replies to the driver's own commands */
 	}
 	leds_update(m);
 	pthread_mutex_unlock(&m->lock);
@@ -790,8 +790,8 @@ void rk3_midi_dispatch(struct rk3_midi *m, const uint8_t *buf, int len,
 
 /* ---- config file ---------------------------------------------------- */
 
-/* Resolve the config path: $RK3_MIDI_CONFIG, else ~/.config/rk3/midi.conf.
- * Returns 0 and fills buf, or -1 if neither is available. */
+/* The config path: $RK3_MIDI_CONFIG, or ~/.config/rk3/midi.conf without it.
+ * Returns 0 and fills `buf`, or -1 if neither is set. */
 static int cfg_path(char *buf, size_t n)
 {
 	const char *env = getenv("RK3_MIDI_CONFIG");
@@ -806,7 +806,7 @@ static int cfg_path(char *buf, size_t n)
 	return 0;
 }
 
-/* Parse a base-10 int from `s` (whole token, no trailing junk). 0 ok, -1 bad. */
+/* Parse the whole token `s` as a decimal integer. Returns 0, or -1 if it is not one. */
 static int parse_int(const char *s, int *out)
 {
 	char *end;
@@ -817,8 +817,8 @@ static int parse_int(const char *s, int *out)
 	return 0;
 }
 
-/* Consume "<kw> <int>" at tok[*i]; advances *i past the value. Returns the int
- * via *out (validated to [lo,hi]) or -1 on a missing/out-of-range value. */
+/* Read the integer after the keyword at tok[*i] and move *i onto it. Returns 0
+ * with the value in *out, or -1 if it is missing or outside lo..hi. */
 static int take_val(char **tok, int n, int *i, int lo, int hi, int *out)
 {
 	if (*i + 1 >= n || parse_int(tok[++(*i)], out) || *out < lo || *out > hi)
@@ -826,7 +826,7 @@ static int take_val(char **tok, int n, int *i, int lo, int hi, int *out)
 	return 0;
 }
 
-/* axis name (treadle/exp1/exp2) -> axis index, or -1. */
+/* The axis with this config name, or -1. */
 static int axis_from_name(const char *name)
 {
 	for (int a = 0; a < RK3_N_ANALOG; a++)
@@ -868,8 +868,8 @@ int rk3_midi_load_config(struct rk3_midi *m, const char *path)
 	if (!m)
 		return -1;
 
-	/* Reset to defaults first so a reload drops settings removed from the
-	 * file (and a re-specified line fully redefines that control). */
+	/* Start from the defaults, so a reload drops a setting that was removed from
+	 * the file and a line fully redefines its control. */
 	pthread_mutex_lock(&m->lock);
 	int rc = load_config_locked(m, path);
 	pthread_mutex_unlock(&m->lock);
@@ -883,13 +883,13 @@ static int load_config_locked(struct rk3_midi *m, const char *path)
 	char pathbuf[1024];
 	if (!path) {
 		if (cfg_path(pathbuf, sizeof(pathbuf)))
-			return 0;                  /* no $HOME/override: keep defaults */
+			return 0;                  /* no path: keep the defaults */
 		path = pathbuf;
 	}
 
 	FILE *f = fopen(path, "r");
 	if (!f)
-		return 0;                          /* missing file: keep defaults */
+		return 0;                          /* no file: keep the defaults */
 
 	fprintf(stderr, "rk3_midi: loading config %s\n", path);
 
@@ -898,11 +898,11 @@ static int load_config_locked(struct rk3_midi *m, const char *path)
 	while (fgets(line, sizeof(line), f)) {
 		lineno++;
 
-		char *hash = strchr(line, '#');    /* strip comment */
+		char *hash = strchr(line, '#');
 		if (hash)
 			*hash = '\0';
 
-		char *tok[32];                     /* tokenize on whitespace and '=' */
+		char *tok[32];                     /* tokens are separated by whitespace and '=' */
 		int n = 0;
 		for (char *p = strtok(line, " \t\r\n=");
 		     p && n < 32; p = strtok(NULL, " \t\r\n="))
@@ -1062,8 +1062,9 @@ static int load_config_locked(struct rk3_midi *m, const char *path)
 	}
 	fclose(f);
 
-	/* Per-axis sanity: a calibration range with min >= max would clamp every
-	 * value to 0; revert that axis. And keep switch hysteresis sane (off<=on). */
+	/* A calibration range with min >= max would pin the pedal at one value, so
+	 * that axis goes back to its default range. The switch must not turn off
+	 * above the point where it turns on. */
 	struct rk3_cfg d;
 	cfg_defaults(&d);
 	for (int a = 0; a < RK3_N_ANALOG; a++) {
@@ -1105,9 +1106,8 @@ static int load_config_locked(struct rk3_midi *m, const char *path)
 	return errors ? 1 : 0;
 }
 
-/* ---- live calibration ------------------------------------------------ */
+/* ---- calibration -------------------------------------------------------- */
 
-/* Start capturing raw min/max for `axis`; handle_analog records while active. */
 void rk3_midi_calib_begin(struct rk3_midi *m, int axis)
 {
 	if (!m || axis < 0 || axis >= RK3_N_ANALOG)
@@ -1115,7 +1115,7 @@ void rk3_midi_calib_begin(struct rk3_midi *m, int axis)
 	m->calib_lo   = INT_MAX;
 	m->calib_hi   = INT_MIN;
 	m->calib_n    = 0;
-	m->calib_axis = axis;            /* set last: handle_analog reads it live */
+	m->calib_axis = axis;            /* last, because handle_analog starts recording once this is set */
 }
 
 /* Replace the number after keyword `kw` in a config line, or add "kw value"
@@ -1142,9 +1142,9 @@ static void set_line_value(char *line, size_t cap, const char *kw, int value)
 	snprintf(line, cap, "%s", out);
 }
 
-/* Rewrite (or create) the config file, replacing just `axis`'s pedal line with
- * its calibMin and calibMax set to the current values. The rest of that line,
- * other lines and comments are preserved verbatim. */
+/* Write the calibration of `axis` into the config file, creating the file if
+ * needed. Only calibMin and calibMax in that pedal's line change. The rest of
+ * the line, the other lines and the comments stay as they are. */
 static void cfg_save_pedal(struct rk3_midi *m, int axis)
 {
 	const char *name = kAxisName[axis];
@@ -1189,7 +1189,7 @@ static void cfg_save_pedal(struct rk3_midi *m, int axis)
 		}
 		fclose(f);
 	} else {
-		/* first write: make sure ~/.config/rk3 exists (default path only) */
+		/* no file yet: create ~/.config/rk3, unless the path was given */
 		const char *home = getenv("HOME");
 		if (home && !getenv("RK3_MIDI_CONFIG")) {
 			char d[1024];
@@ -1208,8 +1208,7 @@ static void cfg_save_pedal(struct rk3_midi *m, int axis)
 		return;
 	}
 	if (!had_file)
-		fputs("# RigKontrol 3 MIDI config "
-		      "(auto-updated by rk3-calibrate)\n", w);
+		fputs("# Rig Kontrol 3 MIDI mapping\n", w);
 	for (int i = 0; i < nlines; i++) {
 		fputs(lines[i], w);
 		free(lines[i]);
@@ -1220,27 +1219,24 @@ static void cfg_save_pedal(struct rk3_midi *m, int axis)
 	fprintf(stderr, "rk3_midi: saved %s calibration to %s\n", name, path);
 }
 
-/* Stop capturing for `axis`, apply the captured range live AND persist it to
- * the config file. Returns 0 (filling out_lo and out_hi if non-NULL) or -1 if
- * the pedal wasn't swept enough (too few samples / no movement). */
 int rk3_midi_calib_finish(struct rk3_midi *m, int axis, int *out_lo, int *out_hi)
 {
 	if (!m || axis < 0 || axis >= RK3_N_ANALOG)
 		return -1;
 	int n = m->calib_n, lo = m->calib_lo, hi = m->calib_hi;
-	m->calib_axis = -1;                      /* stop capturing */
+	m->calib_axis = -1;
 	if (n < 2 || lo >= hi) {
 		fprintf(stderr, "rk3_midi: %s calibration: not enough movement "
 			"(samples=%d)\n", kAxisName[axis], n);
 		return -1;
 	}
-	m->cfg.axis[axis].min = lo;              /* apply live */
+	m->cfg.axis[axis].min = lo;
 	m->cfg.axis[axis].max = hi;
 	if (out_lo) *out_lo = lo;
 	if (out_hi) *out_hi = hi;
 	fprintf(stderr, "rk3_midi: %s calibrated: calibMin %d calibMax %d\n",
 		kAxisName[axis], lo, hi);
-	cfg_save_pedal(m, axis);                 /* persist */
+	cfg_save_pedal(m, axis);
 	return 0;
 }
 
@@ -1293,15 +1289,15 @@ struct rk3_midi *rk3_midi_open(const char *name)
 	struct rk3_midi *m = calloc(1, sizeof(*m));
 	if (!m)
 		return NULL;
-	m->led_fd = -1;                  /* calloc leaves 0 (= stdin); mark unset */
+	m->led_fd = -1;                  /* calloc leaves 0, which is a valid descriptor */
 	m->jack_fd = -1;
 	m->disp_prog = -1;
 	memset(m->jack_rest, -1, sizeof m->jack_rest);
 	pthread_mutex_init(&m->lock, NULL);
 	if (!name)                       /* no CoreMIDI: the mapping alone, for tests */
 		return m;
-	m->calib_axis = -1;              /* not calibrating */
-	cfg_defaults(&m->cfg);           /* override later via rk3_midi_load_config */
+	m->calib_axis = -1;
+	cfg_defaults(&m->cfg);
 
 	CFStringRef cfname = CFStringCreateWithCString(
 		NULL, name, kCFStringEncodingUTF8);
