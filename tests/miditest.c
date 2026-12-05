@@ -50,6 +50,13 @@ static void pedals(struct rk3_midi *m, int exp1, int exp2, int treadle)
 	assert(nsent == sizeof w_ && !memcmp(sent, w_, nsent)); nsent = 0; } while (0)
 #define NOTHING() assert(nsent == 0)
 
+static const char *st_path(const char *cfg)
+{
+	static char st[128];
+	snprintf(st, sizeof st, "%s.state", cfg);
+	return st;
+}
+
 static void mapping_tests(void)
 {
 	char path[] = "/tmp/rk3miditest.XXXXXX";
@@ -175,6 +182,27 @@ static void mapping_tests(void)
 	press(m, 1, 0);
 	rk3_midi_led_frame(m, f); assert(f[4] & 1 << 4);         /* still lit */
 	press(m, 1, 1); SENT(0xB0, 20, 0);                       /* and the next press turns it off */
+
+	/* "previous" and "next" on the same message share one counter, and follow a direct select */
+	w = fopen(path, "w");
+	fputs("button 5 = inc program min 0 max 9 step -1 wrap\n"
+	      "button 6 = inc program min 0 max 9 step 1 wrap\n"
+	      "button 7 = trigger program value 5\n"
+	      "button 8 = inc program ch 2 min 0 max 9\n"
+	      "pedal treadle = off\npedal exp1 = off\npedal exp2 = off\n", w);
+	fclose(w);
+	rk3_midi_close(m);
+	unlink(st_path(path));
+	m = rk3_midi_open(NULL);
+	assert(rk3_midi_load_config(m, NULL) == 0);
+	switches = 0;
+	press(m, 1, 0);
+	press(m, 6, 1); SENT(0xC0, 1); press(m, 6, 0);           /* next: 1 */
+	press(m, 6, 1); SENT(0xC0, 2); press(m, 6, 0);           /* next: 2 */
+	press(m, 5, 1); SENT(0xC0, 1); press(m, 5, 0);           /* previous goes back to 1, not to its own 9 */
+	press(m, 7, 1); SENT(0xC0, 5); press(m, 7, 0);           /* select 5 directly */
+	press(m, 6, 1); SENT(0xC0, 6); press(m, 6, 0);           /* next continues from there */
+	press(m, 8, 1); SENT(0xC1, 1); press(m, 8, 0);           /* another channel keeps its own count */
 
 	/* a mapping in the old folder, ~/.config/rk3, moves to the new one on first use */
 	rk3_midi_close(m);

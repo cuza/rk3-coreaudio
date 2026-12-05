@@ -327,7 +327,21 @@ void rk3_midi_led_frame(struct rk3_midi *m, uint8_t out[RK3_FRAME_LEN])
 static void btn_send(struct rk3_midi *m, int i, int num, int val)
 {
 	const struct rk3_btn *b = &m->cfg.btn[i];
-	send_msg(m, b->type, b->ch >= 0 ? b->ch : m->cfg.channel, num, val);
+	int ch = b->ch >= 0 ? b->ch : m->cfg.channel;
+	send_msg(m, b->type, ch, num, val);
+
+	/* Inc buttons that send the same message count from one value. A "previous"
+	 * and a "next" switch then step through the same list, and both follow a
+	 * switch that selects an entry directly. */
+	for (int j = 0; j < RK3_N_BTN_ALL; j++) {
+		struct rk3_btn *o = &m->cfg.btn[j];
+		if (j == i || o->mode != RK3_INC || o->type != b->type)
+			continue;
+		if ((o->ch >= 0 ? o->ch : m->cfg.channel) != ch || (RK3_HAS_NUMBER(b->type) && o->cc != num))
+			continue;
+		if (val >= o->lo && val <= o->hi)
+			m->inc_val[j] = val;
+	}
 }
 
 static void btn_action(struct rk3_midi *m, int i)
