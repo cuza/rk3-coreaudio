@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 // MARK: - Helper process (src/tools/rk3midihelper.c)
 
 enum Helper {
-    static let label = "com.mihai.rk3.midihelper"
+    static let label = "dev.cuza.rk3.midihelper"
     static let calPort: UInt16 = 17892   // RK3_CTL_UDP_PORT in src/rk3_midi.h
     static let calSeconds = 6.5          // helper captures for RK3_CAL_MS = 6000
 

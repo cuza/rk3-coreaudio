@@ -1,8 +1,11 @@
-# RK3 Mapper: MIDI mapping editor for the rk3-coreaudio helper in ../src
+# RK3 Mapper, the app that edits the pedal's MIDI mapping. The top-level Makefile
+# passes VERSION and SIGN; alone this builds an ad hoc signed 0.0.0.
 APP := build/RK3 Mapper.app
 SWIFTFLAGS := -O -swift-version 5 -target arm64-apple-macos14.0
+VERSION ?= 0.0.0
+SIGN ?= codesign --force --sign -
 
-.PHONY: app test icon install clean
+.PHONY: app test icon clean
 
 # Phony on purpose: the space in the bundle name can't be a make target.
 app:
@@ -10,7 +13,8 @@ app:
 	cp Info.plist "$(APP)/Contents/"
 	cp AppIcon.icns "$(APP)/Contents/Resources/"
 	swiftc $(SWIFTFLAGS) -parse-as-library App.swift Config.swift -o "$(APP)/Contents/MacOS/RK3Mapper"
-	codesign --force --sign - "$(APP)"
+	/usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString $(VERSION)' "$(APP)/Contents/Info.plist"
+	$(SIGN) "$(APP)"
 
 # Regenerate AppIcon.icns (checked in) from tools/makeicon.swift
 icon:
@@ -24,9 +28,6 @@ icon:
 
 test:
 	mkdir -p build && swiftc -swift-version 5 Config.swift tests/main.swift -o build/configtest && ./build/configtest
-
-install: app
-	rm -rf "/Applications/RK3 Mapper.app" && cp -R "$(APP)" /Applications/
 
 clean:
 	rm -rf build

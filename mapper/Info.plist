@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleIdentifier</key><string>com.mihai.rk3mapper</string>
+	<key>CFBundleIdentifier</key><string>dev.cuza.rk3mapper</string>
 	<key>CFBundleName</key><string>RK3 Mapper</string>
 	<key>CFBundleExecutable</key><string>RK3Mapper</string>
 	<key>CFBundlePackageType</key><string>APPL</string>

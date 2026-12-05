@@ -224,7 +224,7 @@ struct RK3Config: Equatable {
         func clamp(_ v: Int, _ lo: Int, _ hi: Int) -> Int { Swift.min(Swift.max(v, lo), hi) }
         func typeWords(_ t: MsgType, _ n: Int) -> String { t.hasNumber ? "\(t.rawValue) \(clamp(n, 0, 127))" : t.rawValue }
         var out = "# RigKontrol 3 MIDI mapping, written by RK3 Mapper.\n"
-        out += "# Format: docs/midi.conf.example\n\n"
+        out += "# Format: helper/midi.conf.example in the source\n\n"
         out += "channel = \(clamp(channel, 1, 16))\n"
         if output != .usb { out += "output = \(output.rawValue)\n" }
         if display != .con { out += "display = \(display.rawValue)\n" }

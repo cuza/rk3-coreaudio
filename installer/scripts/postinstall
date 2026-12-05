@@ -1,0 +1,21 @@
+#!/bin/sh
+# Start the MIDI helper for the logged-in user and make Core Audio load the
+# driver. Only for the running system: an install onto another volume takes
+# effect when that system boots.
+[ "$3" = "/" ] || exit 0
+uid=$(stat -f %u /dev/console)
+[ "$uid" -ne 0 ] && launchctl bootstrap "gui/$uid" /Library/LaunchAgents/dev.cuza.rk3.midihelper.plist
+
+if pgrep -f 'Core Audio Driver \(RigKontrol3' >/dev/null; then
+	# An update: restart only the process that hosts the driver. coreaudiod
+	# starts a new one with the new code and other audio is not interrupted.
+	pkill -9 -f 'Core Audio Driver \(RigKontrol3'
+else
+	# A first install: coreaudiod has to restart to find the driver.
+	# AirPlayXPCHelper goes with it. It registers its audio driver twice as
+	# often after each coreaudiod restart it lives through, until a restart
+	# costs minutes of CPU, and it ignores SIGTERM. launchd starts a new one.
+	killall coreaudiod 2>/dev/null
+	killall -9 AirPlayXPCHelper 2>/dev/null
+fi
+exit 0
