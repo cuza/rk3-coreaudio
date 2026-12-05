@@ -80,11 +80,9 @@ You need the Xcode command line tools.
 ```sh
 make            # the driver, the helper and RK3 Mapper
 make test       # unit tests, no pedal needed
-make pkg        # build/RigKontrol3-<version>.pkg
-make install    # build the package and install it
 ```
 
-The build signs with the Developer ID certificates in your keychain if it finds them. Without them it signs ad hoc, which works on the Mac that built it. `make notarize` submits the package to Apple, using a notarytool keychain profile named `rigkontrol3`.
+The build signs ad hoc, which runs on the Mac that built it. The release package is built, signed and notarized separately, and it is what puts the three components in place.
 
 `make reload` swaps a rebuilt driver into an existing install and restarts only the process that hosts it, so `coreaudiod` keeps running.
 
@@ -93,9 +91,8 @@ The build signs with the Developer ID certificates in your keychain if it finds 
 | Directory | Contents |
 |---|---|
 | `driver/` | The Core Audio plug-in. `rk3_host.m` is the engine: it talks to the pedal through the IOUSBHost framework with 1 ms isochronous requests. `rk3_device.c` presents the device to Core Audio. |
-| `helper/` | The MIDI helper. Core Audio's driver host is sandboxed and cannot use CoreMIDI, so the driver forwards the pedal's control reports to this small program over loopback UDP, and the helper owns the MIDI endpoints. `rk3_midi.c` is the mapping. |
+| `helper/` | The MIDI helper and its launch agent. Core Audio's driver host is sandboxed and cannot use CoreMIDI, so the driver forwards the pedal's control reports to this small program over loopback UDP, and the helper owns the MIDI endpoints. `rk3_midi.c` is the mapping. |
 | `mapper/` | RK3 Mapper, a SwiftUI app that edits the mapping file and tells the helper to reload it. |
-| `installer/` | The package scripts, the installer's screens, the launch agent and the uninstaller. |
 | `tests/` | Tests for the sample codec and the mapping. |
 
 The pedal speaks a vendor protocol, not USB audio class. The packet format and the control commands follow the Linux `snd-usb-caiaq` driver.
