@@ -176,6 +176,26 @@ static void mapping_tests(void)
 	rk3_midi_led_frame(m, f); assert(f[4] & 1 << 4);         /* still lit */
 	press(m, 1, 1); SENT(0xB0, 20, 0);                       /* and the next press turns it off */
 
+	/* a mapping in the old folder, ~/.config/rk3, moves to the new one on first use */
+	rk3_midi_close(m);
+	unsetenv("RK3_MIDI_CONFIG");
+	char home[] = "/tmp/rk3home.XXXXXX", cmd[256];
+	assert(mkdtemp(home));
+	setenv("HOME", home, 1);
+	snprintf(cmd, sizeof cmd, "mkdir -p '%s/.config/rk3/templates' '%s/Library/Application Support' && "
+		 "echo 'button 1 = cc 99' > '%s/.config/rk3/midi.conf'", home, home, home);
+	assert(system(cmd) == 0);
+	m = rk3_midi_open(NULL);
+	assert(rk3_midi_load_config(m, NULL) == 0);
+	switches = 0;
+	press(m, 1, 0);
+	press(m, 1, 1); SENT(0xB0, 99, 127);
+	snprintf(cmd, sizeof cmd, "test -f '%s/Library/Application Support/RigKontrol3/midi.conf' && "
+		 "test -d '%s/Library/Application Support/RigKontrol3/templates' && ! test -e '%s/.config/rk3'", home, home, home);
+	assert(system(cmd) == 0);
+	snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);
+	system(cmd);
+
 	rk3_midi_close(m);
 	rk3_midi_test_sink = NULL;
 	unlink(path);

@@ -3,12 +3,12 @@
 # This file shows every setting with its default, so an unedited copy changes
 # nothing. RK3 Mapper writes the same format. To edit the mapping by hand:
 #
-#   mkdir -p ~/.config/rk3
-#   cp "/Library/Application Support/RigKontrol3/midi.conf.example" ~/.config/rk3/midi.conf
-#   $EDITOR ~/.config/rk3/midi.conf
+#   cd ~/Library/Application\ Support/RigKontrol3
+#   cp "/Library/Application Support/RigKontrol3/midi.conf.example" midi.conf
+#   $EDITOR midi.conf
 #   pkill -HUP rk3midihelper
 #
-# The helper reads ~/.config/rk3/midi.conf when it starts and again on SIGHUP,
+# The helper reads midi.conf in that folder when it starts and again on SIGHUP,
 # so an edit applies without a restart. Set RK3_MIDI_CONFIG to use another file.
 # Without a file the helper uses the defaults below.
 #

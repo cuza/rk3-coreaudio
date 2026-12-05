@@ -31,7 +31,8 @@ struct rk3_midi *rk3_midi_open(const char *name);
 /*
  * Replace the mapping with the defaults plus what the config file sets.
  *
- * A NULL `path` means $RK3_MIDI_CONFIG, or ~/.config/rk3/midi.conf without it.
+ * A NULL `path` means $RK3_MIDI_CONFIG, or without it
+ * ~/Library/Application Support/RigKontrol3/midi.conf.
  * A missing file keeps the defaults. A bad line is reported on stderr and
  * skipped, so that control keeps its default and the rest of the file applies.
  *

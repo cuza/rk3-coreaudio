@@ -790,8 +790,13 @@ void rk3_midi_dispatch(struct rk3_midi *m, const uint8_t *buf, int len,
 
 /* ---- config file ---------------------------------------------------- */
 
-/* The config path: $RK3_MIDI_CONFIG, or ~/.config/rk3/midi.conf without it.
- * Returns 0 and fills `buf`, or -1 if neither is set. */
+/* The config path: $RK3_MIDI_CONFIG, or without it
+ * ~/Library/Application Support/RigKontrol3/midi.conf. The state file and the
+ * templates sit in the same folder. Returns 0 and fills buf, or -1 with no home.
+ *
+ * The folder used to be ~/.config/rk3. The first call moves that folder to the
+ * new place if the new one does not exist yet, so a mapping made with an
+ * earlier version carries over. */
 static int cfg_path(char *buf, size_t n)
 {
 	const char *env = getenv("RK3_MIDI_CONFIG");
@@ -802,7 +807,13 @@ static int cfg_path(char *buf, size_t n)
 	const char *home = getenv("HOME");
 	if (!home || !*home)
 		return -1;
-	snprintf(buf, n, "%s/.config/rk3/midi.conf", home);
+	char dir[1024], old[1024];
+	snprintf(dir, sizeof dir, "%s/Library/Application Support/RigKontrol3", home);
+	snprintf(old, sizeof old, "%s/.config/rk3", home);
+	struct stat st;
+	if (stat(dir, &st) != 0 && rename(old, dir) != 0)
+		mkdir(dir, 0755);                 /* nothing to move: start with an empty folder */
+	snprintf(buf, n, "%s/midi.conf", dir);
 	return 0;
 }
 
@@ -1188,16 +1199,6 @@ static void cfg_save_pedal(struct rk3_midi *m, int axis)
 			}
 		}
 		fclose(f);
-	} else {
-		/* no file yet: create ~/.config/rk3, unless the path was given */
-		const char *home = getenv("HOME");
-		if (home && !getenv("RK3_MIDI_CONFIG")) {
-			char d[1024];
-			snprintf(d, sizeof(d), "%s/.config", home);
-			mkdir(d, 0755);
-			snprintf(d, sizeof(d), "%s/.config/rk3", home);
-			mkdir(d, 0755);
-		}
 	}
 
 	FILE *w = fopen(path, "w");

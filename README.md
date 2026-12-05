@@ -31,7 +31,7 @@ To remove everything:
 sudo "/Library/Application Support/RigKontrol3/uninstall.sh"
 ```
 
-Your mapping in `~/.config/rk3` is kept.
+Your mapping in `~/Library/Application Support/RigKontrol3` is kept.
 
 ## Latency
 
@@ -65,7 +65,7 @@ More that the app can set:
 
 Send MIDI clock to the "RigKontrol 3" output and the display's decimal point blinks on the beat.
 
-The mapping is a text file, `~/.config/rk3/midi.conf`. You can edit it by hand. An annotated example with every option is installed at `/Library/Application Support/RigKontrol3/midi.conf.example`.
+The mapping is a text file, `~/Library/Application Support/RigKontrol3/midi.conf`. You can edit it by hand. An annotated example with every option is installed at `/Library/Application Support/RigKontrol3/midi.conf.example`.
 
 ## Troubleshooting
 

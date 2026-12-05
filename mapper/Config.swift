@@ -1,4 +1,5 @@
-// Model + reader/writer for rk3-coreaudio's ~/.config/rk3/midi.conf.
+// Model, reader and writer for the mapping file,
+// ~/Library/Application Support/RigKontrol3/midi.conf.
 // Mirrors rk3_midi_load_config() in helper/rk3_midi.c. Keep the two in step.
 import Foundation
 
@@ -116,7 +117,7 @@ struct RK3Config: Equatable {
 
     static var defaultURL: URL {
         if let p = ProcessInfo.processInfo.environment["RK3_MIDI_CONFIG"] { return URL(fileURLWithPath: p) }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/rk3/midi.conf")
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RigKontrol3/midi.conf")
     }
     static var templatesURL: URL { defaultURL.deletingLastPathComponent().appendingPathComponent("templates") }
 
