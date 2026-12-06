@@ -23,7 +23,7 @@ sudo "/Library/Application Support/RigKontrol3/uninstall.sh"
 - Audio: 2 in, 2 out, 24 bit, at 44.1, 48, 96 and 192 kHz. The driver adds 8 ms to the IO buffer.
 - MIDI from the nine footswitches, the treadle and the two rear pedal jacks.
 - Switch LEDs and the display, which can follow MIDI sent back to the pedal.
-- The MIDI IN and OUT jacks appear as ports. Nobody has tested them with a device attached.
+- The MIDI IN and OUT jacks appear as ports.
 
 ## Mapping
 
@@ -48,16 +48,9 @@ make test       # unit tests, no pedal needed
 make reload     # swap a rebuilt driver into an existing install
 ```
 
-| Directory | Contents |
-|---|---|
-| `driver/` | Core Audio plug-in. `rk3_host.m` talks to the pedal over USB, `rk3_device.c` presents it to Core Audio. |
-| `helper/` | Owns the MIDI ports. The driver is sandboxed and cannot use CoreMIDI, so it forwards control reports here over loopback UDP. |
-| `mapper/` | RK3 Mapper, a SwiftUI app that edits the mapping file. |
-| `tests/` | Tests for the sample codec and the mapping. |
-
 ## Credits
 
-A fork of [rk3-coreaudio](https://github.com/mihaimetal/rk3-coreaudio) by mihaimetal. The protocol follows the Linux `snd-usb-caiaq` driver by Daniel Mack and Karsten Wiese.
+A fork of [rk3-coreaudio](https://github.com/mihaimetal/rk3-coreaudio) by [@mihaimetal](https://github.com/mihaimetal). The protocol follows the Linux `snd-usb-caiaq` driver by Daniel Mack and Karsten Wiese.
 
 "Rig Kontrol" and "Native Instruments" are trademarks of Native Instruments GmbH.
 
