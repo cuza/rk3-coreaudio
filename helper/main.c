@@ -7,8 +7,9 @@
  * owns the CoreMIDI endpoints, runs the mapping in rk3_midi.c, and sends the
  * display and LED frame back to the driver.
  *
- * The helper never touches USB. It keeps its endpoints up for as long as it
- * runs, so applications always see the "RigKontrol 3" MIDI ports.
+ * The helper never claims the USB device. IOKit tells it when the pedal arrives
+ * on the bus and when it leaves, and it keeps its endpoints up in between, so
+ * applications see the "RigKontrol 3" MIDI ports only with the pedal plugged in.
  *
  * The launch agent dev.cuza.rk3.midihelper starts it at login. Run it by hand
  * with -v to print every decoded report.
@@ -27,6 +28,10 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <stdatomic.h>
+#include <dispatch/dispatch.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 
 #define RK3_CAL_MS 6000          /* how long a calibration records the pedal */
 
@@ -63,16 +68,61 @@ static int bind_udp_loopback(int port)
 	return fd;
 }
 
-int main(int argc, char **argv)
+/* Matches the pedal (USB 17cc:1940). The IOKit call it goes to releases it. */
+static CFMutableDictionaryRef pedal_matching(void)
 {
-	int verbose = 0;
-	for (int i = 1; i < argc; i++)
-		if (strcmp(argv[i], "-v") == 0)
-			verbose = 1;
+	int vid = 0x17cc, pid = 0x1940;
+	CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+	CFNumberRef v = CFNumberCreate(NULL, kCFNumberIntType, &vid);
+	CFNumberRef p = CFNumberCreate(NULL, kCFNumberIntType, &pid);
+	CFDictionarySetValue(match, CFSTR("idVendor"), v);
+	CFDictionarySetValue(match, CFSTR("idProduct"), p);
+	CFRelease(v);
+	CFRelease(p);
+	return match;
+}
 
+/* 1 while the pedal is on the bus. It looks the device up and does not open it. */
+static int pedal_present(void)
+{
+	io_service_t dev = IOServiceGetMatchingService(kIOMainPortDefault, pedal_matching());
+	if (!dev)
+		return 0;
+	IOObjectRelease(dev);
+	return 1;
+}
+
+/* Set when the pedal arrived or left. Starts at 1 so the main loop looks once. */
+static _Atomic int g_usb_changed = 1;
+
+/* IOKit rearms a notification only once its iterator is empty. */
+static void usb_changed(void *ctx, io_iterator_t it)
+{
+	(void)ctx;
+	for (io_object_t o; (o = IOIteratorNext(it)); )
+		IOObjectRelease(o);
+	atomic_store(&g_usb_changed, 1);
+}
+
+static void watch_pedal(void)
+{
+	static io_iterator_t arrived, left;
+	IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+	IONotificationPortSetDispatchQueue(port, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+	if (IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, pedal_matching(),
+					     usb_changed, NULL, &arrived) == KERN_SUCCESS)
+		usb_changed(NULL, arrived);
+	if (IOServiceAddMatchingNotification(port, kIOTerminatedNotification, pedal_matching(),
+					     usb_changed, NULL, &left) == KERN_SUCCESS)
+		usb_changed(NULL, left);
+}
+
+/* Creates the MIDI endpoints and loads the mapping. NULL if CoreMIDI refuses. */
+static struct rk3_midi *midi_up(void)
+{
 	struct rk3_midi *m = rk3_midi_open("RigKontrol 3");
 	if (!m)
-		return 1;
+		return NULL;
 
 	rk3_midi_load_config(m, NULL);
 
@@ -83,11 +133,24 @@ int main(int argc, char **argv)
 
 	if (rk3_midi_enable_jacks(m, "RigKontrol 3 MIDI In", "RigKontrol 3 MIDI Out") != 0)
 		fprintf(stderr, "warning: the MIDI IN and OUT jacks are unavailable\n");
+	return m;
+}
+
+int main(int argc, char **argv)
+{
+	int verbose = 0;
+	for (int i = 1; i < argc; i++)
+		if (strcmp(argv[i], "-v") == 0)
+			verbose = 1;
+
+	/* NULL while the pedal is unplugged: the endpoints exist only with it. */
+	struct rk3_midi *m = NULL;
+	uint64_t retry_at = 0;           /* after CoreMIDI refused the endpoints */
+	watch_pedal();
 
 	int fd = bind_udp_loopback(RK3_MIDI_UDP_PORT);
 	if (fd < 0) {
 		perror("bind (midi port)");
-		rk3_midi_close(m);
 		return 1;
 	}
 	/* recv() returns every 15 ms even with nothing to read. The device reports
@@ -124,19 +187,42 @@ int main(int argc, char **argv)
 	uint64_t cal_deadline = 0;
 
 	while (!g_stop) {
-		if (g_reload) {
-			g_reload = 0;
-			fprintf(stderr, "rk3_midi: reloading config (SIGHUP)\n");
-			rk3_midi_load_config(m, NULL);
-		}
-
 		uint8_t buf[512];
 		ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		int err = errno;                 /* the calls below overwrite errno */
+
+		/* Follow the pedal: when IOKit says it arrived or left, and when a
+		 * report arrives with the endpoints down. */
+		if (atomic_exchange(&g_usb_changed, 0) || (!m && n >= 1 && now_ms() >= retry_at)) {
+			int present = pedal_present();
+			if (present && !m) {
+				m = midi_up();
+				if (!m)
+					retry_at = now_ms() + 1000;
+				if (m)
+					fprintf(stderr, "rk3_midi: pedal connected, MIDI ports up\n");
+			} else if (!present && m) {
+				rk3_midi_close(m);
+				m = NULL;
+				cal_axis = -1;
+				fprintf(stderr, "rk3_midi: pedal unplugged, MIDI ports removed\n");
+			}
+		}
+
+		if (g_reload) {
+			g_reload = 0;
+			if (m) {                         /* midi_up loads the config anyway */
+				fprintf(stderr, "rk3_midi: reloading config (SIGHUP)\n");
+				rk3_midi_load_config(m, NULL);
+			}
+		}
+
 		if (n >= 1) {
-			rk3_midi_dispatch(m, buf, (int)n, verbose);
-		} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-			   errno != EINTR) {
-			perror("recv");
+			if (m)
+				rk3_midi_dispatch(m, buf, (int)n, verbose);
+		} else if (n < 0 && err != EAGAIN && err != EWOULDBLOCK &&
+			   err != EINTR) {
+			fprintf(stderr, "recv: %s\n", strerror(err));
 			break;
 		}
 
@@ -145,7 +231,7 @@ int main(int argc, char **argv)
 			char cbuf[64];
 			ssize_t cn = recv(cfd, cbuf, sizeof(cbuf) - 1, MSG_DONTWAIT);
 			int ax;
-			if (cn > 0) {
+			if (cn > 0 && m) {
 				cbuf[cn] = '\0';
 				if (sscanf(cbuf, "CAL %d", &ax) == 1 &&
 				    ax >= 0 && ax < 3) {
@@ -159,6 +245,8 @@ int main(int argc, char **argv)
 			}
 		}
 
+		if (!m)
+			continue;
 		rk3_midi_tick(m, verbose);
 
 		if (cal_axis >= 0 && now_ms() >= cal_deadline) {

@@ -1,13 +1,14 @@
 /*
- * The Core Audio server plug-in for the Rig Kontrol 3. It publishes one device
- * with a stereo Float32 input stream, a stereo output stream, and a software
- * volume and mute control. The engine in rk3_host.m owns the USB device, holds
- * the audio rings and supplies the clock.
+ * The Core Audio server plug-in for the Rig Kontrol 3. While the pedal is
+ * plugged in it publishes one device with a stereo Float32 input stream, a
+ * stereo output stream, and a software volume and mute control. The engine in
+ * rk3_host.m owns the USB device, holds the audio rings and supplies the clock.
  */
 
 #include "rk3_host.h"
 
 #include <CoreAudio/AudioServerPlugIn.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -164,7 +165,16 @@ static void mute_set(UInt32 v)
  */
 static int       gEngineOpen = 0;
 static pthread_t gSupervisor;
+static dispatch_semaphore_t gWake;      /* the engine signals it when the supervisor should look */
 static int       gSupervisorUp = 0;
+
+/*
+ * The audio device is in the plug-in's device list only while the engine holds
+ * the pedal, so it leaves Core Audio when the pedal is unplugged. The supervisor
+ * sets this after each change to gEngineOpen and tells the host. Property calls
+ * read it without gStateMutex.
+ */
+static _Atomic int gPublished = 0;
 
 /*
  * Zero timestamps come from the engine's clock, which follows the device. Each
@@ -209,12 +219,31 @@ static int engine_open_locked(void)
 	return 1;
 }
 
+/* Tells Core Audio to read the plug-in's device list again. Call without
+ * gStateMutex: the host reads properties back, and some of those take it. */
+static void announce_device_list(void)
+{
+	static const AudioObjectPropertyAddress changed[2] = {
+		{ kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal,
+		  kAudioObjectPropertyElementMain },
+		{ kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal,
+		  kAudioObjectPropertyElementMain },
+	};
+	if (gHost && gHost->PropertiesChanged)
+		gHost->PropertiesChanged(gHost, kObjID_PlugIn, 2, changed);
+}
+
 /*
  * Claims the device as soon as the plug-in loads and keeps it. It retries while
  * the device is absent or claimed, and closes the engine when the device is
- * unplugged. If the device comes back while an application still has IO
- * running, audio resumes without the application having to stop and start.
+ * unplugged. It publishes the audio device when the engine is open and withdraws
+ * it when not. It sleeps until the engine reports that the pedal arrived, left
+ * or stopped answering. While the pedal is on the bus and the engine cannot open
+ * it, it tries again every half second, because nothing announces another
+ * process letting go of the pedal.
  */
+static void supervisor_wake(void) { dispatch_semaphore_signal(gWake); }
+
 static void *engine_supervisor(void *arg)
 {
 	(void)arg;
@@ -230,8 +259,17 @@ static void *engine_supervisor(void *arg)
 			DLOG("supervisor: device back during IO; audio %{public}s",
 			     rk3h_audio_start() ? "resumed" : "did not start");
 		}
+		if (!gEngineOpen)
+			gIOCount = 0;                  /* the audio device is withdrawn, and its IO with it */
+		int publish = gEngineOpen;
 		pthread_mutex_unlock(&gStateMutex);
-		usleep(2 * 1000 * 1000);
+
+		if (atomic_exchange(&gPublished, publish) != publish) {
+			DLOG("supervisor: audio device %{public}s", publish ? "published" : "withdrawn");
+			announce_device_list();
+		}
+		dispatch_semaphore_wait(gWake, (publish || !rk3h_present()) ? DISPATCH_TIME_FOREVER
+			: dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
 	}
 	return NULL;
 }
@@ -269,6 +307,8 @@ static OSStatus Drv_Initialize(AudioServerPlugInDriverRef inDriver,
 
 	pthread_mutex_lock(&gStateMutex);
 	if (!gSupervisorUp) {
+		gWake = dispatch_semaphore_create(0);
+		rk3h_watch(supervisor_wake);
 		if (pthread_create(&gSupervisor, NULL, engine_supervisor, NULL) == 0)
 			gSupervisorUp = 1;
 		else
@@ -278,7 +318,7 @@ static OSStatus Drv_Initialize(AudioServerPlugInDriverRef inDriver,
 	return 0;
 }
 
-/* The plug-in has one fixed device, so it creates and destroys none. */
+/* The plug-in's one device follows the pedal, so the host creates and destroys none. */
 static OSStatus Drv_CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc,
 		const AudioServerPlugInClientInfo *c, AudioObjectID *out)
 { (void)d;(void)desc;(void)c;(void)out; return kAudioHardwareUnsupportedOperationError; }
@@ -463,11 +503,11 @@ static OSStatus Drv_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjec
 	case kAudioDevicePropertyModelUID:
 		*outSize = sizeof(CFStringRef); return 0;
 	case kAudioObjectPropertyOwnedObjects:
-		if (o == kObjID_PlugIn) { *outSize = sizeof(AudioObjectID); return 0; }
+		if (o == kObjID_PlugIn) { *outSize = atomic_load(&gPublished) ? sizeof(AudioObjectID) : 0; return 0; }
 		if (o == kObjID_Device) { *outSize = 4 * sizeof(AudioObjectID); return 0; }
 		*outSize = 0; return 0;
 	case kAudioPlugInPropertyDeviceList:
-		*outSize = sizeof(AudioObjectID); return 0;
+		*outSize = atomic_load(&gPublished) ? sizeof(AudioObjectID) : 0; return 0;
 	case kAudioPlugInPropertyTranslateUIDToDevice:
 		*outSize = sizeof(AudioObjectID); return 0;
 	case kAudioPlugInPropertyResourceBundle:
@@ -568,8 +608,10 @@ static OSStatus Drv_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 	/* ---- plugin ---- */
 	case kAudioObjectPropertyOwnedObjects:
 		if (o == kObjID_PlugIn) {
-			*outSize = sizeof(AudioObjectID);
-			if (out) ((AudioObjectID *)out)[0] = kObjID_Device;
+			/* The same list as kAudioPlugInPropertyDeviceList below. */
+			*outSize = (atomic_load(&gPublished) && inSize >= sizeof(AudioObjectID))
+				 ? sizeof(AudioObjectID) : 0;
+			if (out && *outSize) *(AudioObjectID *)out = kObjID_Device;
 		} else if (o == kObjID_Device) {
 			UInt32 n = inSize / sizeof(AudioObjectID);
 			AudioObjectID ids[4] = { kObjID_Stream_Input, kObjID_Stream_Output,
@@ -582,14 +624,17 @@ static OSStatus Drv_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 		}
 		return 0;
 	case kAudioPlugInPropertyDeviceList:
-		*outSize = sizeof(AudioObjectID);
-		if (out) *(AudioObjectID *)out = kObjID_Device;
+		/* Empty while the pedal is unplugged. */
+		*outSize = (atomic_load(&gPublished) && inSize >= sizeof(AudioObjectID))
+			 ? sizeof(AudioObjectID) : 0;
+		if (out && *outSize) *(AudioObjectID *)out = kObjID_Device;
 		return 0;
 	case kAudioPlugInPropertyTranslateUIDToDevice: {
 		CFStringRef uid = q ? *(CFStringRef *)q : NULL;
 		*outSize = sizeof(AudioObjectID);
 		*(AudioObjectID *)out =
-			(uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) ==
+			(atomic_load(&gPublished) && uid &&
+			 CFStringCompare(uid, CFSTR(kDevice_UID), 0) ==
 				kCFCompareEqualTo) ? kObjID_Device : kAudioObjectUnknown;
 		return 0;
 	}
@@ -614,7 +659,9 @@ static OSStatus Drv_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID 
 	case kAudioDevicePropertyClockDomain:
 		*outSize = sizeof(UInt32); *(UInt32 *)out = 0; return 0;
 	case kAudioDevicePropertyDeviceIsAlive:
-		*outSize = sizeof(UInt32); *(UInt32 *)out = 1; return 0;
+		*outSize = sizeof(UInt32);
+		*(UInt32 *)out = atomic_load(&gPublished) ? 1 : 0;
+		return 0;
 	case kAudioDevicePropertyDeviceIsRunning:
 		pthread_mutex_lock(&gStateMutex);
 		*(UInt32 *)out = (gIOCount > 0) ? 1 : 0;
@@ -832,12 +879,10 @@ static OSStatus Drv_StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt3
 	OSStatus rc = 0;
 	pthread_mutex_lock(&gStateMutex);
 	if (gIOCount == 0) {
-		/* The supervisor usually has the engine open already. If the device
-		 * appeared within its last 2 s poll, open it here under the same lock. */
-		if (!gEngineOpen)
-			engine_open_locked();
+		/* The audio device is published only with the engine open, so this
+		 * fails only in the moment before the supervisor withdraws it. */
 		if (!gEngineOpen) {
-			DLOG("StartIO: engine not open (device absent/claimed?)");
+			DLOG("StartIO: engine not open (the pedal was just unplugged)");
 			rc = kAudioHardwareNotRunningError;
 		} else if (!rk3h_audio_start()) {
 			DLOG("StartIO: audio_start FAILED");
@@ -860,6 +905,8 @@ static OSStatus Drv_StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32
 {
 	(void)d;(void)o;(void)c;
 	pthread_mutex_lock(&gStateMutex);
+	if (gIOCount == 0)
+		DLOG("StopIO: nothing running (the device was withdrawn)");
 	if (gIOCount > 0 && --gIOCount == 0) {
 		/* The engine keeps the device and the foot controls. It also streams
 		 * silence for a few seconds, in case IO starts again. */

@@ -72,6 +72,16 @@ void rk3h_close(void);
  * The owner should rk3h_close() and open again when the device is back. */
 bool rk3h_dead(void);
 
+/* True while the device is on the USB bus, whoever holds it. */
+bool rk3h_present(void);
+
+/*
+ * Calls fn whenever the owner should look again: the device arrived on the bus,
+ * left it, or the engine declared it dead. fn runs on another thread and must
+ * only wake the owner. Call once, before the first rk3h_open.
+ */
+void rk3h_watch(void (*fn)(void));
+
 /* Change the sample rate. Stops a stream that is still lingering. */
 bool rk3h_set_rate(int rate);
 

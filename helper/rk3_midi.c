@@ -747,6 +747,20 @@ static void jack_out_read(const MIDIPacketList *pl, void *refCon, void *srcRef)
 	}
 }
 
+/*
+ * CoreMIDI gives a new endpoint a random unique ID. Applications remember a
+ * port by that ID, and the helper creates its ports again on every plug-in, so
+ * each port asks for the same ID every time. CoreMIDI refuses an ID another
+ * endpoint holds, and the port then keeps the random one.
+ */
+enum { RK3_ID_SOURCE = 0x524B3301, RK3_ID_DEST, RK3_ID_JACK_IN, RK3_ID_JACK_OUT };
+
+static void keep_id(MIDIEndpointRef endpoint, SInt32 id)
+{
+	if (endpoint)
+		MIDIObjectSetIntegerProperty(endpoint, kMIDIPropertyUniqueID, id);
+}
+
 int rk3_midi_enable_jacks(struct rk3_midi *m, const char *in_name, const char *out_name)
 {
 	if (!m)
@@ -767,6 +781,8 @@ int rk3_midi_enable_jacks(struct rk3_midi *m, const char *in_name, const char *o
 		st = MIDIDestinationCreate(m->client, out, jack_out_read, m, &m->jack_out);
 	CFRelease(in);
 	CFRelease(out);
+	keep_id(m->jack_in, RK3_ID_JACK_IN);
+	keep_id(m->jack_out, RK3_ID_JACK_OUT);
 	if (st != noErr) {
 		fprintf(stderr, "rk3_midi_enable_jacks: CoreMIDI refused (%d)\n", (int)st);
 		return -1;
@@ -1291,6 +1307,7 @@ int rk3_midi_enable_clock_sync(struct rk3_midi *m, const char *dest_name)
 	OSStatus st = MIDIDestinationCreate(m->client, cn, dest_read, m, &m->dest);
 	if (cn)
 		CFRelease(cn);
+	keep_id(m->dest, RK3_ID_DEST);
 	if (st != noErr) {
 		fprintf(stderr, "rk3_midi_enable_clock_sync: "
 			"MIDIDestinationCreate failed (%d)\n", (int)st);
@@ -1330,6 +1347,7 @@ struct rk3_midi *rk3_midi_open(const char *name)
 			(int)st);
 		goto fail;
 	}
+	keep_id(m->source, RK3_ID_SOURCE);
 
 	CFRelease(cfname);
 	return m;

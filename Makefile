@@ -37,7 +37,7 @@ $(DRIVER): $(wildcard driver/*) VERSION
 helper: $(HELPER)
 $(HELPER): $(wildcard helper/*.c helper/*.h) driver/rk3_ports.h
 	mkdir -p $(B)
-	$(CC) $(CFLAGS) helper/main.c helper/rk3_midi.c -framework CoreFoundation -framework CoreMIDI -o $@
+	$(CC) $(CFLAGS) helper/main.c helper/rk3_midi.c -framework CoreFoundation -framework CoreMIDI -framework IOKit -o $@
 	$(SIGN) --identifier dev.cuza.rk3.midihelper $@
 
 mapper:

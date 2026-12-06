@@ -76,6 +76,8 @@ static uint32_t bpp;
 
 static bool wanted, streaming;                 /* wanted: the owner asked for audio */
 static _Atomic bool dead;
+static void (*on_change)(void);            /* set once by rk3h_watch, before any event */
+static void changed(void) { if (on_change) on_change(); }
 static uint32_t stream_gen, stop_gen;
 
 static uint8_t in_ring[RING_BYTES] __attribute__((aligned(16)));
@@ -580,6 +582,7 @@ static void ctl_recover(void)
 			LOG("control reads keep failing; giving the device up: %{public}s", err.description.UTF8String);
 			dead = true;
 			stop_streaming();
+			changed();
 			return;
 		}
 		for (int i = 0; i < CTL_READS; i++) ctl_read([iface ioDataWithCapacity:64 error:nil]);
@@ -732,15 +735,20 @@ static io_service_t find_interface(void)
 	return IOServiceGetMatchingService(kIOMainPortDefault, m);   /* consumes m */
 }
 
+/* Matches the pedal's USB device. The IOKit call it goes to releases it. */
+static CFMutableDictionaryRef device_matching(void)
+{
+	return [IOUSBHostDevice
+		createMatchingDictionaryWithVendorID:@VID productID:@PID bcdDevice:nil deviceClass:nil
+		deviceSubclass:nil deviceProtocol:nil speed:nil productIDArray:nil];
+}
+
 /* With no owner the RK3 sits unconfigured and interface 0 does not exist yet. */
 static io_service_t interface_service(void)
 {
 	io_service_t s = find_interface();
 	if (s) return s;
-	CFMutableDictionaryRef m = [IOUSBHostDevice
-		createMatchingDictionaryWithVendorID:@VID productID:@PID bcdDevice:nil deviceClass:nil
-		deviceSubclass:nil deviceProtocol:nil speed:nil productIDArray:nil];
-	io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault, m);
+	io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault, device_matching());
 	if (!d) return 0;
 	NSError *err;
 	IOUSBHostDevice *dev = [[IOUSBHostDevice alloc] initWithIOService:d options:IOUSBHostObjectInitOptionsNone
@@ -835,6 +843,7 @@ bool rk3h_open(int r)
 			LOG("device removed");
 			dead = true;
 			stop_streaming();
+			changed();
 		}
 	}];
 	IOObjectRelease(s);
@@ -871,6 +880,35 @@ void rk3h_close(void)
 }
 
 bool rk3h_dead(void) { return dead; }
+
+bool rk3h_present(void)
+{
+	io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault, device_matching());
+	if (d) IOObjectRelease(d);
+	return d != 0;
+}
+
+/* IOKit rearms a notification only once its iterator is empty. */
+static void usb_changed(void *ctx, io_iterator_t it)
+{
+	(void)ctx;
+	for (io_object_t o; (o = IOIteratorNext(it)); ) IOObjectRelease(o);
+	changed();
+}
+
+void rk3h_watch(void (*fn)(void))
+{
+	static io_iterator_t arrived, left;
+	on_change = fn;
+	IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+	IONotificationPortSetDispatchQueue(port, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+	if (IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, device_matching(),
+					     usb_changed, NULL, &arrived) == KERN_SUCCESS)
+		usb_changed(NULL, arrived);
+	if (IOServiceAddMatchingNotification(port, kIOTerminatedNotification, device_matching(),
+					     usb_changed, NULL, &left) == KERN_SUCCESS)
+		usb_changed(NULL, left);
+}
 
 void rk3h_tune(int p, int in, int out)
 {
