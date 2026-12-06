@@ -1,8 +1,7 @@
 # Rig Kontrol 3 for macOS
+<img width="1462" height="885" alt="image" src="https://github.com/user-attachments/assets/a5e67a4f-98e2-4041-b8fe-6e60c878f185" />
 
-Makes the Native Instruments Rig Kontrol 3 work on Apple Silicon Macs: audio interface, MIDI foot controller, and an app to map the controls.
-
-Independent software. Native Instruments did not make it and does not support it.
+Makes the Native Instruments Rig Kontrol 3 work on Apple Silicon Macs: audio interface, MIDI foot controller, and an app to map the controls just like Native Instruments Controller Editor used to do.
 
 ## Install
 
@@ -20,7 +19,7 @@ sudo "/Library/Application Support/RigKontrol3/uninstall.sh"
 
 ## What works
 
-- Audio: 2 in, 2 out, 24 bit, at 44.1, 48, 96 and 192 kHz. The driver adds 8 ms to the IO buffer.
+- Audio: 2 in, 2 out, 24 bit, at 44.1, 48, 96 and 192 kHz. The driver adds about 8 ms to the IO buffer.
 - MIDI from the nine footswitches, the treadle and the two rear pedal jacks.
 - Switch LEDs and the display, which can follow MIDI sent back to the pedal.
 - The MIDI IN and OUT jacks appear as ports.
