@@ -51,8 +51,9 @@ enum Helper {
 final class MIDIMonitor: ObservableObject {
     static let sourceName = "RigKontrol 3"
     @Published var values: [String: Int] = [:]   // MsgType.key -> last value
-    @Published var flash: Set<String> = []       // keys seen in the last 250 ms (tap pulses are value then rest)
     @Published var connected = false
+    @Published var pressed: Set<Int> = []        // switches held down now, from the helper's switch reports
+    private var pressSource: DispatchSourceRead?
     private var client = MIDIClientRef()
     private var port = MIDIPortRef()
     private var sources: [MIDIEndpointRef] = []
@@ -66,6 +67,33 @@ final class MIDIMonitor: ObservableObject {
             if !msgs.isEmpty { DispatchQueue.main.async { self?.apply(msgs) } }
         }
         connect()
+        listenForPresses()
+    }
+
+    // The helper forwards each switch report to RK3_UI_UDP_PORT (driver/rk3_ports.h):
+    // a command byte, then one bit per switch.
+    private func listenForPresses() {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        a.sin_family = sa_family_t(AF_INET)
+        a.sin_port = UInt16(17894).bigEndian
+        a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &a) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard fd >= 0, bound == 0 else { close(fd); return }
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        src.setEventHandler { [weak self] in
+            var buf = [UInt8](repeating: 0, count: 64)
+            let n = recv(fd, &buf, buf.count, 0)
+            guard n >= 2, buf[0] == 0x4 else { return }
+            // Switches 1 to 9 arrive as bits 4, 5, 6, 7, 0, 1, 2, 3, 8 (kLabelToBit in helper/rk3_midi.c).
+            let bits = [4, 5, 6, 7, 0, 1, 2, 3, 8]
+            self?.pressed = Set(bits.indices.filter { bits[$0] / 8 < n - 1 && buf[1 + bits[$0] / 8] >> (bits[$0] % 8) & 1 == 1 })
+        }
+        src.resume()
+        pressSource = src
     }
 
     private func connect() {
@@ -77,13 +105,12 @@ final class MIDIMonitor: ObservableObject {
         }
         sources.forEach { MIDIPortConnectSource(port, $0, nil) }
         connected = !sources.isEmpty
+        if !connected { values = [:]; pressed = [] }   // no stale meter or LED for an unplugged pedal
     }
 
     private func apply(_ msgs: [(String, Int)]) {
         for (key, v) in msgs {
             values[key] = v
-            flash.insert(key)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.flash.remove(key) }
         }
     }
 
@@ -152,7 +179,7 @@ final class AppModel: ObservableObject {
             try config.save()
             config = RK3Config.load()   // show values clamped the same way the file has them
             saved = config
-            status = Helper.reload() ? "Saved and applied" : "Saved. The MIDI helper isn't running, so it applies on next start."
+            status = Helper.reload() ? "Saved and applied" : "Saved. It applies when the pedal connects."
         } catch {
             status = "Save failed: \(error.localizedDescription)"
         }
@@ -226,7 +253,7 @@ final class AppModel: ObservableObject {
     // Only that pedal's calibration is merged back, so unsaved edits survive.
     func calibrate(_ p: Pedal) {
         guard midi.connected, Helper.startCalibration(p) else {
-            status = "Calibration needs the RK3 plugged in and the MIDI helper running"
+            status = "Plug in the pedal to calibrate"
             return
         }
         calibrating = p
@@ -290,7 +317,7 @@ struct RK3MapperApp: App {
 
 enum Theme {
     static let accent = Color(red: 1.0, green: 0.29, blue: 0.23)
-    static let canvasTop = Color(white: 0.17), canvasBottom = Color(white: 0.08)
+    static let canvas = Color(white: 0.11)
     static let panel = Color(white: 0.115)
 }
 
@@ -305,7 +332,6 @@ struct ContentView: View {
             InspectorView(model: model, midi: midi).frame(width: 310)
         }
         .frame(minWidth: 960, minHeight: 520)
-        .navigationSubtitle(midi.connected ? "Rig Kontrol 3 connected" : "Rig Kontrol 3 not connected")
         .toolbar {
             ToolbarItem {
                 Button { model.revert() } label: { Label("Revert", systemImage: "arrow.uturn.backward") }
@@ -329,16 +355,16 @@ struct ContentView: View {
                 .scaleEffect(max(scale, 0.5))
                 .frame(width: g.size.width, height: g.size.height)
         }
-        .background(RadialGradient(colors: [Theme.canvasTop, Theme.canvasBottom],
-                                   center: .center, startRadius: 40, endRadius: 700))
+        .background(Theme.canvas)
         .overlay(alignment: .bottom) { statusBar }
     }
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            Circle().fill(midi.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
-            Text(midi.connected ? "Connected"
-                 : "Not connected. Plug in the RK3. If it stays this way, check that the MIDI helper is installed.")
+            if !midi.connected {
+                Circle().fill(Color.orange).frame(width: 8, height: 8)
+                Text("Not connected. Plug in the pedal. If it stays this way, install the package again.")
+            }
             Spacer()
             Text(model.status)
         }
@@ -385,32 +411,17 @@ struct InspectorView: View {
     }
 
     private var header: some View {
-        let (icon, title, subtitle, chip): (String, String, String, String) = {
+        let (title, subtitle): (String, String?) = {
             switch model.selected {
-            case .button(let i):
-                let b = model.config.buttons[i]
-                return ("circle.circle.fill", i == 8 ? "Toe switch" : "Switch \(i + 1)", i == 8 ? "Switch 9, under the treadle" : "Foot switch", b.type.chip(b.cc))
-            case .pedal(let p):
-                if let j = model.config.jackSwitch[p] { return ("circle.circle.fill", p.title, "Footswitch", j.type.chip(j.cc)) }
-                return ("slider.vertical.3", p.title, "Expression pedal", model.config.pedals[p]!.chipText)
+            case .button(let i): return i == 8 ? ("Toe switch", "Switch 9, under the treadle") : ("Switch \(i + 1)", nil)
+            case .pedal(let p): return (p.title, nil)
             }
         }()
-        return HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 38, height: 38)
-                .background(Circle().fill(Theme.accent.opacity(0.14)))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Text(chip)
-                .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                .padding(.horizontal, 9).padding(.vertical, 4)
-                .background(Capsule().fill(Color.white.opacity(0.08)))
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.title3.weight(.semibold))
+            if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 6)
     }
 
@@ -495,8 +506,8 @@ struct InspectorView: View {
                 }
             } footer: {
                 Text(v.ledIn
-                     ? "The LED shows what the host last sent back for this control, so it follows changes made on screen."
-                     : "The LED shows the switch's own state. The host can still set a toggle by sending the same message back.")
+                     ? "The LED shows what your software last sent back for this control, so it follows changes made on screen."
+                     : "The LED shows the switch's own state. Your software can still set a toggle by sending the same message back.")
             }
         }
     }
@@ -524,7 +535,7 @@ struct InspectorView: View {
             Section {
                 Toggle("A footswitch is plugged in", isOn: isSwitch)
             } footer: {
-                Text("Treats this jack as one more switch. Start with the footswitch released: the helper takes the first reading as the released position.")
+                Text("Treats this jack as one more switch. Start with the footswitch released. The first reading counts as the released position.")
             }
         }
         if isSwitch.wrappedValue {
@@ -574,7 +585,7 @@ struct InspectorView: View {
             Button {
                 model.calibrate(p)
             } label: {
-                Label(model.calibrating == p ? "Sweep the pedal now…" : "Calibrate…", systemImage: "scope")
+                Text(model.calibrating == p ? "Sweep the pedal now" : "Calibrate")
                     .frame(maxWidth: .infinity)
             }
             .disabled(model.calibrating != nil)
@@ -626,7 +637,7 @@ extension PedalMap {
 // MARK: - Device drawing (laid out like NI Controller Editor's RK3 view)
 
 struct DeviceView: View {
-    static let size = CGSize(width: 630, height: 312)
+    static let size = CGSize(width: 638, height: 334)
     static let cell = CGSize(width: 104, height: 116)
     // As printed on the hardware: the top row doubles as Guitar Rig shortcuts.
     static let labels = ["1", "2", "3", "4", "5 / PREV", "6 / NEXT", "7 / TUNER", "8 / TAP", "9"]
@@ -637,9 +648,18 @@ struct DeviceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            jacks.padding(.leading, 118)
+            jackRow { _ in   // the two jack sockets, seen from above
+                Rectangle().fill(Color(white: 0.2)).frame(width: 34, height: 7)
+            }
+            .padding(.leading, 14)
+            // The treadle runs the body's full depth and overhangs it a little,
+            // as on the hardware. The jack strip only spans the switches.
             HStack(spacing: 10) {
-                VStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(spacing: 4) {
+                        jackLabel
+                        jackRow { jack($0) }
+                    }
                     HStack(spacing: 8) {
                         ForEach(4..<8, id: \.self) { switchCell($0) }
                     }
@@ -647,7 +667,7 @@ struct DeviceView: View {
                         ForEach(0..<4, id: \.self) { switchCell($0) }
                     }
                 }
-                treadle
+                treadle.padding(.vertical, -8)
             }
             .padding(14)
             .background(chassis(radius: 14))
@@ -667,32 +687,37 @@ struct DeviceView: View {
                                                  startPoint: .top, endPoint: .bottom), lineWidth: 1))
     }
 
-    // The two rear expression jacks, labelled 2, Pedal, 1 in the original.
-    private var jacks: some View {
-        HStack(spacing: 18) {
-            jack(.exp2, "EXP 2")
-            jack(.exp1, "EXP 1")
+    // The two rear pedal jacks sit above switches 6 and 7, jack 2 on the left.
+    private func jackRow<V: View>(@ViewBuilder _ item: @escaping (Pedal) -> V) -> some View {
+        HStack(spacing: 8) {
+            ForEach([Pedal.exp2, .exp1], id: \.self) { item($0).frame(width: Self.cell.width) }
         }
-        .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 6)
-        .background(chassis(radius: 10, topOnly: true))
+        .padding(.leading, Self.cell.width + 8)
     }
 
-    private func jack(_ p: Pedal, _ name: String) -> some View {
-        HStack(spacing: 7) {
-            Circle().strokeBorder(Color(white: 0.55), lineWidth: 2)
-                .background(Circle().fill(Color.black))
-                .frame(width: 12, height: 12)
-            Text(name).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
-            let text = config.jackSwitch[p].map { $0.type.chip($0.cc) } ?? config.pedals[p]!.chipText
-            Chip(text: text, selected: selected == .pedal(p), dimmed: text == "Off")
+    // Printed on the hardware as one label between the two jacks: 2, a rule, PEDAL, a rule, 1.
+    private var jackLabel: some View {
+        let rule = Rectangle().fill(Color.white.opacity(0.35)).frame(height: 1)
+        return HStack(spacing: 6) {
+            Text("2"); rule; Text("PEDAL"); rule; Text("1")
         }
-        .contentShape(Rectangle())
-        .onTapGesture { selected = .pedal(p) }
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.55))
+        .padding(.horizontal, (Self.cell.width - 76) / 2)   // as wide as the two chips
+        .frame(width: Self.cell.width * 2 + 8)
+        .padding(.leading, Self.cell.width + 8)
+    }
+
+    private func jack(_ p: Pedal) -> some View {
+        let text = config.jackSwitch[p].map { $0.type.chip($0.cc) } ?? config.pedals[p]!.chipText
+        return Chip(text: text, selected: selected == .pedal(p), dimmed: text == "Off")
+            .contentShape(Rectangle())
+            .onTapGesture { selected = .pedal(p) }
     }
 
     private func switchCell(_ i: Int) -> some View {
         let b = config.buttons[i]
-        let lit = isLit(b)
+        let lit = isLit(i)
         return Well(selected: selected == .button(i)) {
             VStack(spacing: 8) {
                 HStack {
@@ -702,7 +727,7 @@ struct DeviceView: View {
                     LED(lit: lit)
                 }
                 .padding(.horizontal, 11)
-                FootSwitch(pressed: lit)
+                FootSwitch(pressed: midi.pressed.contains(i))
                 Chip(text: b.type.chip(b.cc), selected: selected == .button(i), dimmed: b.type == .off)
             }
         }
@@ -713,25 +738,39 @@ struct DeviceView: View {
     private var treadle: some View {
         let b = config.buttons[8]
         return TreadleView(
-            level: level(.treadle),
+            tilt: tilt,
             chip: config.pedals[.treadle]!.chipText,
             selected: selected == .pedal(.treadle),
             toeChip: b.type.chip(b.cc),
             toeOff: b.type == .off,
-            toeLit: isLit(b),
+            toeLit: isLit(8),
+            toePressed: midi.pressed.contains(8),
             toeSelected: selected == .button(8),
             onPedal: { selected = .pedal(.treadle) },
             onToe: { selected = .button(8) })
     }
 
-    // Lit like the hardware LED in "for MIDI out": on while the control's last
-    // value is above its off value, and for a moment after any message from it.
-    private func isLit(_ b: ButtonMap) -> Bool {
+    // The same rule as the hardware LED (btn_led in helper/rk3_midi.c): a toggle
+    // shows its latch, inc shows "above its minimum", and the rest show the switch
+    // being held. With "LED for MIDI in" the pedal follows what the software sends
+    // back, which this app cannot see, so the control's own last value stands in.
+    private func isLit(_ i: Int) -> Bool {
+        let b = config.buttons[i]
         guard b.type != .off else { return false }
-        let key = b.type.key(b.cc)
-        if midi.flash.contains(key) { return true }
-        guard b.type.hasValue, b.mode != .trigger, let v = midi.values[key] else { return false }
-        return v > (b.mode == .inc ? b.min : min(b.rest, b.value))
+        let v = midi.values[b.type.key(b.cc)]
+        switch b.mode {
+        case .toggle: return (v ?? 0) > min(b.rest, b.value)
+        case .inc: return !b.ledIn && (v ?? 0) > b.min
+        default: return b.ledIn ? (v ?? 0) > min(b.rest, b.value) : midi.pressed.contains(i)
+        }
+    }
+
+    // Flat with the toe fully down, and before the treadle has sent a value.
+    // The toe end rises up to 20 degrees as the pedal comes back to the heel.
+    private var tilt: Double {
+        let m = config.pedals[.treadle]!
+        guard m.enabled, midi.values[m.type.key(m.cc)] != nil else { return 0 }
+        return (level(.treadle) - 1) * 20
     }
 
     private func level(_ p: Pedal) -> Double {
@@ -779,16 +818,19 @@ struct FootSwitch: View {
             Circle()
                 .fill(LinearGradient(colors: [Color(white: 0.06), Color(white: 0.34)], startPoint: .top, endPoint: .bottom))
                 .frame(width: 40, height: 40)
-            Circle()
-                .fill(LinearGradient(colors: [Color(white: 0.98), Color(white: 0.4)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: 31, height: 31)
-            Circle()
-                .fill(RadialGradient(colors: [Color(white: 0.86), Color(white: 0.58)],
-                                     center: UnitPoint(x: 0.4, y: 0.35), startRadius: 0, endRadius: 14))
-                .frame(width: 23, height: 23)
+            Group {   // the cap sinks and darkens while the switch is down
+                Circle()
+                    .fill(LinearGradient(colors: [Color(white: 0.98), Color(white: 0.4)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 31, height: 31)
+                Circle()
+                    .fill(RadialGradient(colors: [Color(white: 0.86), Color(white: 0.58)],
+                                         center: UnitPoint(x: 0.4, y: 0.35), startRadius: 0, endRadius: 14))
+                    .frame(width: 23, height: 23)
+            }
+            .scaleEffect(pressed ? 0.8 : 1)
+            .brightness(pressed ? -0.25 : 0)
         }
-        .scaleEffect(pressed ? 0.92 : 1)
         .shadow(color: .black.opacity(0.55), radius: pressed ? 1 : 3, y: pressed ? 1 : 2)
         .animation(.easeOut(duration: 0.07), value: pressed)
     }
@@ -808,17 +850,17 @@ struct Chip: View {
                                                   startPoint: .top, endPoint: .bottom)))
             .opacity(dimmed ? 0.45 : 1)
             .overlay(shape.stroke(selected ? Theme.accent : Color.black.opacity(0.4), lineWidth: selected ? 2 : 1))
-            .shadow(color: selected ? Theme.accent.opacity(0.7) : .clear, radius: 5)
     }
 }
 
 struct TreadleView: View {
-    let level: Double
+    let tilt: Double
     let chip: String
     let selected: Bool
     let toeChip: String
     let toeOff: Bool
     let toeLit: Bool
+    let toePressed: Bool
     let toeSelected: Bool
     let onPedal: () -> Void
     let onToe: () -> Void
@@ -826,34 +868,30 @@ struct TreadleView: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        HStack(spacing: 8) {
-            VStack(spacing: 8) {
-                toe
-                VStack(spacing: 6) {   // rubber tread, then the pedal's assignment
-                    ForEach(0..<8, id: \.self) { _ in
-                        Capsule().fill(LinearGradient(colors: [Color.black.opacity(0.75), Color(white: 0.2)],
-                                                      startPoint: .top, endPoint: .bottom))
-                    }
-                    Chip(text: chip, selected: selected, dimmed: chip == "Off").padding(.top, 4)
+        VStack(spacing: 8) {
+            toe.hidden()   // keeps the room for the toe switch drawn on top
+            VStack(spacing: 6) {   // rubber tread, then the pedal's assignment
+                ForEach(0..<11, id: \.self) { _ in
+                    Capsule().fill(LinearGradient(colors: [Color.black.opacity(0.75), Color(white: 0.2)],
+                                                  startPoint: .top, endPoint: .bottom))
                 }
+                Chip(text: chip, selected: selected, dimmed: chip == "Off").padding(.top, 4)
             }
-            GeometryReader { g in   // position meter, the pedal's full height
-                ZStack(alignment: .bottom) {
-                    Capsule().fill(Color.black.opacity(0.6))
-                    Capsule().fill(Theme.accent).frame(height: max(5, g.size.height * level))
-                        .shadow(color: Theme.accent.opacity(0.8), radius: 4)
-                }
-            }
-            .frame(width: 5)
         }
         .padding(10)
-        .frame(width: 124)
+        .frame(width: 132)
         .background(shape.fill(LinearGradient(colors: [Color(white: hover ? 0.16 : 0.13), Color(white: 0.07)],
                                               startPoint: .top, endPoint: .bottom)))
         .overlay(shape.stroke(selected ? Theme.accent : Color.white.opacity(0.14), lineWidth: selected ? 2 : 1))
         .contentShape(shape)
         .onHover { hover = $0 }
         .onTapGesture(perform: onPedal)
+        // The plate rocks with the pedal: its toe end, at the top, lifts toward the
+        // viewer as the pedal comes up. No easing, so it does not trail the foot.
+        // The hinge sits 30% up from the heel.
+        .rotation3DEffect(.degrees(tilt), axis: (x: 1, y: 0, z: 0), anchor: UnitPoint(x: 0.5, y: 0.7), perspective: 0.6)
+        // The toe switch is on the body under the plate, so it stays still.
+        .overlay(alignment: .topLeading) { toe.frame(width: 132 - 20).padding(10) }
     }
 
     // The toe switch at the top of the pedal. Its tap wins over the pedal's.
@@ -865,7 +903,7 @@ struct TreadleView: View {
                 Spacer()
                 LED(lit: toeLit)
             }
-            FootSwitch(pressed: toeLit).scaleEffect(0.8).frame(height: 32)
+            FootSwitch(pressed: toePressed).scaleEffect(0.8).frame(height: 32)
             Chip(text: toeChip, selected: toeSelected, dimmed: toeOff)
         }
         .padding(.horizontal, 6).padding(.vertical, 8)

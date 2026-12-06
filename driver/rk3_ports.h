@@ -8,5 +8,6 @@
 #define RK3_LED_UDP_PORT      17891   /* helper -> driver: display and LED frame */
 #define RK3_CTL_UDP_PORT      17892   /* mapper -> helper: "CAL <axis>" starts a pedal calibration */
 #define RK3_MIDI_OUT_UDP_PORT 17893   /* helper -> driver: bytes for the MIDI OUT jack, up to 61 per datagram */
+#define RK3_UI_UDP_PORT       17894   /* helper -> mapper: each switch report, so the picture shows what is held down */
 
 #endif

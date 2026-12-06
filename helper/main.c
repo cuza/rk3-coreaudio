@@ -220,6 +220,15 @@ int main(int argc, char **argv)
 		if (n >= 1) {
 			if (m)
 				rk3_midi_dispatch(m, buf, (int)n, verbose);
+			/* Pass switch reports (command 0x4) on to RK3 Mapper. A toggle
+			 * sends no MIDI on release, so MIDI alone cannot show a press.
+			 * Nothing listens while the app is closed, and that is fine. */
+			if (buf[0] == 0x4) {
+				struct sockaddr_in ui = { .sin_family = AF_INET,
+					.sin_port = htons(RK3_UI_UDP_PORT),
+					.sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+				(void)sendto(fd, buf, (size_t)n, 0, (struct sockaddr *)&ui, sizeof(ui));
+			}
 		} else if (n < 0 && err != EAGAIN && err != EWOULDBLOCK &&
 			   err != EINTR) {
 			fprintf(stderr, "recv: %s\n", strerror(err));
